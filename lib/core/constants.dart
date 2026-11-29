@@ -6,7 +6,7 @@ class AppConstants {
   static const String appTitleUpper = 'SHOW SCOUT';
   static const String appSubtitle = 'AV NETWORK HEALTH';
   static const String sourceAppId = 'show_scout';
-  static const String appVersion = '0.5.1-beta';
+  static const String appVersion = '0.5.2-beta';
 
   static const int defaultSnmpPort = 161;
   static const String defaultCommunity = 'public';

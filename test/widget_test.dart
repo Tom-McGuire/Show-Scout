@@ -39,8 +39,8 @@ void main() {
     expect(find.text('SHOW SCOUT'), findsOneWidget);
     expect(find.text('No Switches Monitored Yet'), findsOneWidget);
 
-    // Launch Demo Rig
-    await tester.tap(find.text('Demo'));
+    // Launch Demo Rig via standardized "Load Demo" button
+    await tester.tap(find.text('Load Demo'));
     await tester.pump();
 
     expect(find.text('FOH Core Switch'), findsOneWidget);
@@ -105,7 +105,7 @@ void main() {
     await tester.pumpAndSettle();
 
     // Open Switch Setup Guide Dialog
-    await tester.tap(find.text('Guide'));
+    await tester.tap(find.byTooltip('Switch Setup Guide'));
     await tester.pumpAndSettle();
     expect(find.text('Switch SNMPv2c Setup Guide (Read-Only)'), findsOneWidget);
     await tester.tap(find.text('Close'));
