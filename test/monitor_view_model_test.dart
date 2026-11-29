@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:network_suite_shared/network_suite_shared.dart';
 import 'package:show_scout/data/repositories/monitor_repository.dart';
 import 'package:show_scout/data/services/network_adapter_service.dart';
+import 'package:show_scout/data/services/report_export_service.dart';
 import 'package:show_scout/data/services/snmp/snmp_poller_service.dart';
 import 'package:show_scout/domain/models/launch_adapter_config.dart';
 import 'package:show_scout/domain/models/monitored_switch.dart';
@@ -181,5 +182,41 @@ void main() {
     expect(vm.switches, hasLength(1));
     expect(vm.switches.first.friendlyName, 'Dimmer Rack Switch');
     expect(vm.switches.first.isOnline, isTrue);
+
+    // Verify removeSwitch, poll interval, inspector toggle, and clearAlerts
+    vm.setPollInterval(10);
+    expect(vm.pollIntervalSeconds, 10);
+    vm.selectSwitchPort('10.10.1.99', portNumber: 1);
+    expect(vm.selectedSwitch?.ipAddress, '10.10.1.99');
+    expect(vm.selectedPort?.portNumber, 1);
+    vm.toggleInspectorExpanded();
+    expect(vm.inspectorExpanded, isFalse);
+
+    vm.removeSwitch('10.10.1.99');
+    expect(vm.switches, isEmpty);
+    expect(vm.selectedSwitch, isNull);
+  });
+
+  test('ReportExportService escapes CSV commas/quotes and handles offline switches', () {
+    const sw = MonitoredSwitch(
+      ipAddress: '10.10.1.77',
+      friendlyName: 'FOH, "Main" Switch',
+      isOnline: false,
+      ports: [
+        SwitchPortTelemetry(
+          portNumber: 1,
+          ifIndex: 1,
+          portName: '0/1',
+          portAlias: 'Uplink, A',
+          isOperUp: false,
+        ),
+      ],
+    );
+    final csv = ReportExportService.toCsv(switches: [sw]);
+    expect(csv, contains('"FOH, ""Main"" Switch"'));
+    expect(csv, contains('"Uplink, A"'));
+
+    final md = ReportExportService.toMarkdown(switches: [sw], alerts: const []);
+    expect(md, contains('OFFLINE'));
   });
 }

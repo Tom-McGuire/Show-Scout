@@ -81,10 +81,28 @@ void main() {
     expect(find.textContaining('Likely Show Impact:'), findsWidgets);
     expect(find.textContaining('What to Check:'), findsWidgets);
 
-    // Switch to Connected Devices Table view
+    // Switch to Connected Devices Table view and rename a device end-to-end
     await tester.tap(find.text('Connected Devices Table'));
     await tester.pump();
     expect(find.text('FOH ETC Eos Apex'), findsWidgets);
+
+    await tester.tap(find.byTooltip('Rename Device (Syncs Across Suite)').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Rename Device'), findsOneWidget);
+    await tester.enterText(
+      find.widgetWithText(TextField, 'FOH ETC Eos Apex'),
+      'Primary Eos Console',
+    );
+    await tester.tap(find.text('Save Name'));
+    await tester.pumpAndSettle();
+    expect(find.text('Primary Eos Console'), findsWidgets);
+
+    // Open User Manual Dialog via ? button
+    await tester.tap(find.byTooltip('User Manual'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('User Manual'), findsOneWidget);
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
 
     // Open Switch Setup Guide Dialog
     await tester.tap(find.text('Guide'));

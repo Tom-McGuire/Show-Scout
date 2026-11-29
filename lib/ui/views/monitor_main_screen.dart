@@ -1,5 +1,8 @@
+import 'dart:convert';
+import 'dart:io';
 import 'dart:ui';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
@@ -94,6 +97,65 @@ class _MonitorMainScreenState extends State<MonitorMainScreen>
   }
 
   Future<void> _handleExport(MonitorViewModel vm, String format) async {
+    if (format == 'import_netdesign') {
+      try {
+        final pickedFiles = await FilePicker.pickFiles(
+          dialogTitle: 'Import Net-Design Project (.netdesign)',
+          type: FileType.custom,
+          allowedExtensions: const ['netdesign', 'json'],
+        );
+        if (pickedFiles.isEmpty || !mounted) return;
+        final path = pickedFiles.single.path;
+        if (path == null) return;
+        final raw = await File(path).readAsString();
+        final res = await vm.importNetDesignJson(raw);
+        if (!mounted || res == null) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Loaded "${res.projectName}" (${res.targets.length} switches) and locked Design Baseline.',
+            ),
+            duration: const Duration(seconds: 3),
+          ),
+        );
+      } catch (e) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to read .netdesign file: $e')),
+        );
+      }
+      return;
+    }
+
+    if (format == 'export_netdesign_file') {
+      try {
+        final content = vm.exportNetDesignJson();
+        final bytes = Uint8List.fromList(utf8.encode(content));
+        final outputUri = await FilePicker.saveFile(
+          dialogTitle: 'Export Live Rig to Net-Design (.netdesign)',
+          fileName: 'show_scout_rig.netdesign',
+          bytes: bytes,
+        );
+        if (outputUri != null && mounted) {
+          final savedTarget = outputUri.scheme == 'file'
+              ? outputUri.toFilePath()
+              : outputUri.toString();
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('Exported Net-Design topology to $savedTarget'),
+              duration: const Duration(seconds: 3),
+            ),
+          );
+        }
+      } catch (e) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to export .netdesign file: $e')),
+        );
+      }
+      return;
+    }
+
     final content = switch (format) {
       'csv' => vm.exportCsvReport(),
       'json' => vm.exportJsonReport(),

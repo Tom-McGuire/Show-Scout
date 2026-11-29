@@ -6,6 +6,7 @@ import '../../core/constants.dart';
 import '../../data/repositories/monitor_repository.dart';
 import '../../data/services/baseline_service.dart';
 import '../../data/services/demo_rig_generator.dart';
+import '../../data/services/net_design_bridge_service.dart';
 import '../../data/services/network_adapter_service.dart';
 import '../../data/services/report_export_service.dart';
 import '../../data/services/snmp/snmp_poller_service.dart';
@@ -51,13 +52,15 @@ class MonitorViewModel extends ChangeNotifier {
     SyslogListener? syslogListener,
     SyslogPortCorrelator? syslogCorrelator,
     BaselineService? baselineService,
+    NetDesignBridgeService? netDesignBridge,
     this.initialAdapterConfig,
     bool autoLoadAdapters = true,
   }) : _repository = repository ?? MonitorRepository(),
        _adapterService = adapterService ?? const NetworkAdapterService(),
        _syslogListener = syslogListener ?? SyslogListenerService(),
        _syslogCorrelator = syslogCorrelator ?? SyslogPortCorrelator(),
-       _baselineService = baselineService ?? const BaselineService() {
+       _baselineService = baselineService ?? const BaselineService(),
+       _netDesignBridge = netDesignBridge ?? const NetDesignBridgeService() {
     _dbSub = _repository.database.onDatabaseChanged.listen((_) {
       _refreshDeviceNamesFromDb();
     });
@@ -72,6 +75,7 @@ class MonitorViewModel extends ChangeNotifier {
   final SyslogListener _syslogListener;
   final SyslogPortCorrelator _syslogCorrelator;
   final BaselineService _baselineService;
+  final NetDesignBridgeService _netDesignBridge;
   final LaunchAdapterConfig? initialAdapterConfig;
 
   StreamSubscription<void>? _dbSub;
@@ -718,6 +722,70 @@ class MonitorViewModel extends ChangeNotifier {
     }).toList();
     _rebuildAlerts();
     _safeNotify();
+  }
+
+  // --- Net-Design (.netdesign) Bidirectional Bridge ---
+  /// Exports the currently monitored switches, discovered endpoints, and
+  /// LLDP/access links as a Net-Design `.netdesign` JSON document (`schemaVersion: 1`).
+  String exportNetDesignJson({String projectName = 'Show Scout Live Capture'}) {
+    return _netDesignBridge.exportToNetDesignJson(
+      _switches,
+      projectName: projectName,
+    );
+  }
+
+  /// Imports a Net-Design `.netdesign` JSON file: adds all switches that have
+  /// a Management IP, locks the imported Design Baseline so live drift can be
+  /// verified immediately, and triggers a poll (unless [pollNow] is false).
+  Future<NetDesignImportResult?> importNetDesignJson(
+    String rawJson, {
+    String community = AppConstants.defaultCommunity,
+    int snmpPort = AppConstants.defaultSnmpPort,
+    bool pollNow = true,
+  }) async {
+    final result = _netDesignBridge.importNetDesignJson(
+      rawJson,
+      defaultCommunity: community,
+      defaultSnmpPort: snmpPort,
+    );
+    if (result == null) {
+      _lastError =
+          'Invalid .netdesign file. Expected a Net-Design JSON project with at least one switch.';
+      _fixCommand = null;
+      _safeNotify();
+      return null;
+    }
+
+    if (_isDemoMode) {
+      exitDemoMode();
+    }
+
+    for (final target in result.targets) {
+      final idx = _targets.indexWhere((t) => t.ipAddress == target.ipAddress);
+      if (idx >= 0) {
+        _targets[idx] = target;
+      } else {
+        _targets.add(target);
+      }
+    }
+
+    _baseline = result.baseline;
+    if (result.switchesMissingIp.isNotEmpty) {
+      _lastError =
+          'Imported "${result.projectName}" (${result.targets.length} switches). '
+          'Skipped ${result.switchesMissingIp.length} switch(es) without Management IP: '
+          '${result.switchesMissingIp.join(', ')}.';
+    } else {
+      _lastError = null;
+    }
+    _fixCommand = null;
+    _rebuildAlerts();
+    _safeNotify();
+
+    if (pollNow && result.targets.isNotEmpty) {
+      await pollAllSwitches();
+    }
+    return result;
   }
 
   // --- Export Helpers ---

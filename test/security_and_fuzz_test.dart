@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:show_scout/data/services/baseline_service.dart';
+import 'package:show_scout/data/services/net_design_bridge_service.dart';
 import 'package:show_scout/data/services/snmp/snmp_parsers.dart';
 import 'package:show_scout/data/services/snmp/vendor_oid_profiles.dart';
 import 'package:show_scout/data/services/syslog/syslog_listener_service.dart';
@@ -227,6 +228,28 @@ void main() {
         ),
         isNull,
       );
+    });
+  });
+
+  group('Security & Fuzzing — NetDesignBridgeService (.netdesign)', () {
+    test('importNetDesignJson safely rejects malformed, oversized, and out-of-range files', () {
+      const bridge = NetDesignBridgeService();
+      final badInputs = [
+        '',
+        'not json',
+        '[]',
+        '{}',
+        '{"switches": []}',
+        '{"switches": "invalid"}',
+        '{"switches": [{"id": "", "ports": "bad", "links": 123}]}',
+        '{"switches": [{"id": "sw1", "managementIp": "999.999.1.1", "stpPriority": -999999, "ports": [{"portNumber": -5, "nativeVlan": 99999}]}], "links": [{"sourceNodeId": "sw1", "sourcePortNumber": -1, "targetNodeId": "ghost", "targetPortNumber": 0}]}',
+        'A' * (NetDesignBridgeService.maxJsonChars + 10),
+      ];
+
+      for (final raw in badInputs) {
+        expect(() => bridge.importNetDesignJson(raw), returnsNormally);
+      }
+      expect(bridge.importNetDesignJson('{"switches": []}'), isNull);
     });
   });
 }

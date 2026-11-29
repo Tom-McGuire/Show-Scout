@@ -230,7 +230,7 @@ class TopControlBar extends StatelessWidget {
                     ),
                   ),
                   PopupMenuButton<String>(
-                    tooltip: 'Export Show Health Report',
+                    tooltip: 'Import / Export Reports & .netdesign',
                     onSelected: onExport,
                     color: AppTheme.surfaceElevated,
                     icon: Icon(
@@ -239,6 +239,32 @@ class TopControlBar extends StatelessWidget {
                       color: AppTheme.textSecondary,
                     ),
                     itemBuilder: (_) => [
+                      PopupMenuItem(
+                        value: 'import_netdesign',
+                        child: Text(
+                          'Import Net-Design (.netdesign)…',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: AppTheme.accent,
+                          ),
+                        ),
+                      ),
+                      PopupMenuItem(
+                        value: 'export_netdesign_file',
+                        enabled: vm.switches.isNotEmpty,
+                        child: Text(
+                          'Export to Net-Design (.netdesign)…',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: vm.switches.isNotEmpty
+                                ? AppTheme.accent
+                                : AppTheme.textMuted,
+                          ),
+                        ),
+                      ),
+                      const PopupMenuDivider(),
                       PopupMenuItem(
                         value: 'markdown',
                         child: Text(
