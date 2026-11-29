@@ -30,7 +30,7 @@ class UserManualDialog extends StatelessWidget {
         ],
       ),
       content: SizedBox(
-        width: 600,
+        width: 620,
         child: SingleChildScrollView(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -43,27 +43,42 @@ class UserManualDialog extends StatelessWidget {
                     'to enter switch IPs or scan local ARP neighbors, and click "Start".',
               ),
               _section(
-                '2. Reading the Rack Faceplate Grid',
+                '2. Automatic Rig Memory & OS Keychain Security',
+                'Show Scout automatically remembers your switches, poll/Syslog settings, and locked '
+                    'Show Baseline across restarts so multi-day rigs resume with one click. '
+                    'SNMPv2c community strings are stored securely in your OS Keychain (Windows Credential '
+                    'Manager, macOS Keychain, Linux libsecret) and never written to plaintext JSON. '
+                    'Use "Forget Saved Rig & Secrets" in the Import/Export menu when moving to a new venue.',
+              ),
+              _section(
+                '3. Reading the Rack Faceplate Grid',
                 '• Green Port: Healthy link at full expected speed.\n'
                     '• Amber Port: 100M step-down on a trunk, half-duplex, CRC errors, high bandwidth (>=80%), or weak fiber Rx (< -14 dBm).\n'
                     '• Red Port: PoE overload/fault, broken STP, critical fiber Rx (< -18 dBm), or dropped baseline-locked link.\n'
                     '• Purple Port (BLK): Healthy Spanning Tree Ring Split (Backup path).',
               ),
               _section(
-                '3. Lock Show Baseline (Focus / Soundcheck)',
+                '4. Lock Show Baseline (Focus / Soundcheck)',
                 'Once your rig is tested and healthy, click "Lock Baseline" in the Top Control Bar. '
                     'Show Scout records every active port, negotiated speed, connected MAC address, VLAN, '
                     'STP Root, and switch uptime. Any deviation mid-show triggers an immediate plain-English alert '
                     'and appears in the Tier 5 BASELINE DIFF tab.',
               ),
               _section(
-                '4. Real-Time Syslog Correlation (UDP 514 / 5140)',
+                '5. Net-Design (.netdesign) Import & Export',
+                '• Import Net-Design (.netdesign): Loads switches with Management IPs and locks a Design '
+                    'Baseline automatically so you can verify your live cabling against your pre-show design.\n'
+                    '• Export to Net-Design (.netdesign): Exports your live switches, VLANs, IGMP Queriers, '
+                    'LLDP trunks, and discovered devices (credential-free) for offline STP/VLAN/multicast analysis.',
+              ),
+              _section(
+                '6. Real-Time Syslog Correlation (UDP 514 / 5140)',
                 'Point your switches\' Syslog target to your Show Scout laptop IP. '
                     'Show Scout normalizes vendor port names (Cisco, Netgear, Luminex), detects intermittent '
                     'cable flapping (>= 3 transitions in 60s), and correlates events to your named devices.',
               ),
               _section(
-                '5. Cross-Suite Device Naming & Dark/Light Mode',
+                '7. Cross-Suite Device Naming & Dark/Light Mode',
                 'Renaming any device saves directly to shared_devices.db and updates ARP-Scout, '
                     'Net Route Scout, Syslog Server, and Packet Inspector in real time. '
                     'Theme changes toggled in Net-App-Launcher synchronize automatically.',
