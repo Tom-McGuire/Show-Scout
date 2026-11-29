@@ -306,6 +306,17 @@ class TopControlBar extends StatelessWidget {
                             ),
                           ),
                         ),
+                      const PopupMenuDivider(),
+                      PopupMenuItem(
+                        value: 'forget_rig',
+                        child: Text(
+                          'Forget Saved Rig & Secrets',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: AppTheme.error,
+                          ),
+                        ),
+                      ),
                     ],
                   ),
                 ],

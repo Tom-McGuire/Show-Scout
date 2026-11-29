@@ -9,6 +9,7 @@ import '../../data/services/demo_rig_generator.dart';
 import '../../data/services/net_design_bridge_service.dart';
 import '../../data/services/network_adapter_service.dart';
 import '../../data/services/report_export_service.dart';
+import '../../data/services/rig_persistence_service.dart';
 import '../../data/services/snmp/snmp_poller_service.dart';
 import '../../data/services/syslog/syslog_listener_service.dart';
 import '../../data/services/syslog/syslog_port_correlator.dart';
@@ -53,20 +54,26 @@ class MonitorViewModel extends ChangeNotifier {
     SyslogPortCorrelator? syslogCorrelator,
     BaselineService? baselineService,
     NetDesignBridgeService? netDesignBridge,
+    RigPersistenceService? rigPersistence,
     this.initialAdapterConfig,
     bool autoLoadAdapters = true,
+    bool autoLoadSavedRig = false,
   }) : _repository = repository ?? MonitorRepository(),
        _adapterService = adapterService ?? const NetworkAdapterService(),
        _syslogListener = syslogListener ?? SyslogListenerService(),
        _syslogCorrelator = syslogCorrelator ?? SyslogPortCorrelator(),
        _baselineService = baselineService ?? const BaselineService(),
-       _netDesignBridge = netDesignBridge ?? const NetDesignBridgeService() {
+       _netDesignBridge = netDesignBridge ?? const NetDesignBridgeService(),
+       _rigPersistence = rigPersistence ?? RigPersistenceService() {
     _dbSub = _repository.database.onDatabaseChanged.listen((_) {
       _refreshDeviceNamesFromDb();
     });
     _syslogSub = _syslogListener.onEvent.listen(ingestSyslogEvent);
     if (autoLoadAdapters) {
       unawaited(refreshAdapters());
+    }
+    if (autoLoadSavedRig) {
+      unawaited(loadSavedRig());
     }
   }
 
@@ -76,6 +83,7 @@ class MonitorViewModel extends ChangeNotifier {
   final SyslogPortCorrelator _syslogCorrelator;
   final BaselineService _baselineService;
   final NetDesignBridgeService _netDesignBridge;
+  final RigPersistenceService _rigPersistence;
   final LaunchAdapterConfig? initialAdapterConfig;
 
   StreamSubscription<void>? _dbSub;
@@ -288,6 +296,7 @@ class MonitorViewModel extends ChangeNotifier {
     if (_isMonitoring) {
       _restartPollTimer();
     }
+    _persistRigIfLive();
     _safeNotify();
   }
 
@@ -340,6 +349,7 @@ class MonitorViewModel extends ChangeNotifier {
   Future<void> setSyslogPort(int port) async {
     if (_syslogPort == port) return;
     _syslogPort = port;
+    _persistRigIfLive();
     _safeNotify();
     if (_syslogListener.isListening) {
       await startSyslogListener();
@@ -414,6 +424,7 @@ class MonitorViewModel extends ChangeNotifier {
       _baselineDrifts = [];
     }
     _rebuildAlerts();
+    _persistRigIfLive();
     _safeNotify();
   }
 
@@ -489,6 +500,7 @@ class MonitorViewModel extends ChangeNotifier {
       _targets.add(target);
     }
     _lastError = null;
+    _persistRigIfLive();
     _safeNotify();
     await pollAllSwitches();
   }
@@ -501,7 +513,69 @@ class MonitorViewModel extends ChangeNotifier {
       _selectedSwitchIp = null;
       _selectedPortNumber = null;
     }
+    if (!_isDemoMode) {
+      unawaited(_rigPersistence.deleteSwitchSecret(ipAddress));
+      _persistRigIfLive();
+    }
     _safeNotify();
+  }
+
+  /// Restores the remembered rig (switch targets, OS-keychain communities,
+  /// poll/Syslog settings, and locked baseline) from disk on startup.
+  Future<bool> loadSavedRig() async {
+    final saved = await _rigPersistence.loadRig();
+    if (_disposed || saved == null) return false;
+    _targets
+      ..clear()
+      ..addAll(saved.targets);
+    _pollIntervalSeconds = saved.pollIntervalSeconds;
+    _syslogPort = saved.syslogPort;
+    _baseline = saved.baseline;
+    _switches = saved.targets
+        .map(
+          (t) => MonitoredSwitch(
+            ipAddress: t.ipAddress,
+            friendlyName: t.customName ?? t.ipAddress,
+            community: t.community,
+            snmpPort: t.snmpPort,
+            isOnline: true,
+          ),
+        )
+        .toList();
+    _safeNotify();
+    return true;
+  }
+
+  /// Clears all saved switches, baseline, and OS-keychain secrets for a new venue.
+  Future<void> forgetSavedRig() async {
+    stopMonitoring();
+    final ips = _targets.map((t) => t.ipAddress).toList();
+    await _rigPersistence.clearSavedRig(ips);
+    _targets.clear();
+    _switches = [];
+    _alerts = [];
+    _syslogEvents.clear();
+    _syslogAlertsByKey.clear();
+    _syslogCorrelator.resetFlapHistory();
+    _baseline = null;
+    _baselineDrifts = [];
+    _selectedSwitchIp = null;
+    _selectedPortNumber = null;
+    _safeNotify();
+  }
+
+  void _persistRigIfLive() {
+    if (_isDemoMode || _disposed) return;
+    unawaited(
+      _rigPersistence.saveRig(
+        SavedRigState(
+          targets: List<SwitchTargetConfig>.from(_targets),
+          pollIntervalSeconds: _pollIntervalSeconds,
+          syslogPort: _syslogPort,
+          baseline: _baseline,
+        ),
+      ),
+    );
   }
 
   Future<List<DiscoveredSwitchCandidate>> discoverSwitches({
@@ -780,6 +854,7 @@ class MonitorViewModel extends ChangeNotifier {
     }
     _fixCommand = null;
     _rebuildAlerts();
+    _persistRigIfLive();
     _safeNotify();
 
     if (pollNow && result.targets.isNotEmpty) {

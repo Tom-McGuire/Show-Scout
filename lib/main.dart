@@ -114,6 +114,7 @@ class _ShowScoutAppState extends State<ShowScoutApp> {
     return ChangeNotifierProvider<MonitorViewModel>(
       create: (_) => MonitorViewModel(
         initialAdapterConfig: widget.launchAdapterConfig,
+        autoLoadSavedRig: true,
       ),
       child: app,
     );

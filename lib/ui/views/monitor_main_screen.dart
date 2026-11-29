@@ -97,6 +97,18 @@ class _MonitorMainScreenState extends State<MonitorMainScreen>
   }
 
   Future<void> _handleExport(MonitorViewModel vm, String format) async {
+    if (format == 'forget_rig') {
+      await vm.forgetSavedRig();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Cleared saved rig configuration and OS keychain secrets.'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+      return;
+    }
+
     if (format == 'import_netdesign') {
       try {
         final pickedFiles = await FilePicker.pickFiles(

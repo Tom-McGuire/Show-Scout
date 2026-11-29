@@ -28,6 +28,7 @@ class _AddSwitchDialogState extends State<AddSwitchDialog> {
 
   String? _validationError;
   bool _discovering = false;
+  bool _obscureCommunity = true;
   List<DiscoveredSwitchCandidate> _discovered = const [];
 
   @override
@@ -151,13 +152,29 @@ class _AddSwitchDialogState extends State<AddSwitchDialog> {
                     flex: 2,
                     child: TextField(
                       controller: _communityController,
+                      obscureText: _obscureCommunity,
                       style: TextStyle(
                         fontSize: 12,
                         fontFamily: 'monospace',
                         color: AppTheme.textPrimary,
                       ),
-                      decoration: const InputDecoration(
+                      decoration: InputDecoration(
                         labelText: 'SNMPv2c Community',
+                        suffixIcon: IconButton(
+                          tooltip: _obscureCommunity
+                              ? 'Show Community String'
+                              : 'Hide Community String',
+                          icon: Icon(
+                            _obscureCommunity
+                                ? Icons.visibility_outlined
+                                : Icons.visibility_off_outlined,
+                            size: 15,
+                            color: AppTheme.textSecondary,
+                          ),
+                          onPressed: () => setState(
+                            () => _obscureCommunity = !_obscureCommunity,
+                          ),
+                        ),
                       ),
                     ),
                   ),

@@ -1,0 +1,229 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:network_suite_shared/network_suite_shared.dart';
+import 'package:path/path.dart' as p;
+
+import '../../core/constants.dart';
+import '../../domain/models/monitored_switch.dart';
+import '../../domain/models/show_baseline.dart';
+import 'snmp/snmp_parsers.dart';
+
+/// Abstract credential vault backed by the OS Keychain (Windows Credential
+/// Manager, macOS Keychain, Linux libsecret) in production and an in-memory
+/// fake in tests.
+abstract class SecretVault {
+  Future<String?> read(String key);
+  Future<void> write(String key, String value);
+  Future<void> delete(String key);
+}
+
+/// Production [SecretVault] using `flutter_secure_storage`.
+class OsKeychainSecretVault implements SecretVault {
+  OsKeychainSecretVault({FlutterSecureStorage? storage})
+    : _storage = storage ?? const FlutterSecureStorage();
+
+  final FlutterSecureStorage _storage;
+
+  @override
+  Future<String?> read(String key) async {
+    try {
+      return await _storage.read(key: key);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<void> write(String key, String value) async {
+    try {
+      await _storage.write(key: key, value: value);
+    } catch (_) {
+      // Non-fatal in headless environments without a running secret service.
+    }
+  }
+
+  @override
+  Future<void> delete(String key) async {
+    try {
+      await _storage.delete(key: key);
+    } catch (_) {}
+  }
+}
+
+/// Persisted show rig configuration restored on startup.
+class SavedRigState {
+  const SavedRigState({
+    required this.targets,
+    this.pollIntervalSeconds = AppConstants.defaultPollIntervalSeconds,
+    this.syslogPort = AppConstants.unprivilegedSyslogPort,
+    this.baseline,
+  });
+
+  final List<SwitchTargetConfig> targets;
+  final int pollIntervalSeconds;
+  final int syslogPort;
+  final ShowBaseline? baseline;
+}
+
+/// Persists Show Scout's configured rig (switch IPs, friendly names, SNMP ports,
+/// poll/Syslog settings, and locked baseline) to a local JSON file while keeping
+/// all SNMP community strings strictly inside the OS native credential vault.
+class RigPersistenceService {
+  RigPersistenceService({
+    SecretVault? secretVault,
+    this.customFilePath,
+  }) : _secretVault = secretVault ?? OsKeychainSecretVault();
+
+  static const int maxRigFileBytes = 4 * 1024 * 1024;
+  static const String _communityKeyPrefix = 'show_scout.snmp.community.';
+
+  final SecretVault _secretVault;
+  final String? customFilePath;
+
+  String get _filePath =>
+      customFilePath ??
+      p.join(SharedDeviceDatabase.getDefaultDirectoryPath(), 'show_scout_rig.json');
+
+  static String communitySecretKey(String ipAddress) =>
+      '$_communityKeyPrefix${ipAddress.trim()}';
+
+  /// Saves non-sensitive rig metadata to JSON and stores SNMP community strings
+  /// exclusively in the OS credential vault (never in plaintext JSON).
+  Future<void> saveRig(SavedRigState state) async {
+    final file = File(_filePath);
+    if (!await file.parent.exists()) {
+      await file.parent.create(recursive: true);
+    }
+
+    // Store community strings securely in the OS Keychain
+    for (final target in state.targets) {
+      await _secretVault.write(
+        communitySecretKey(target.ipAddress),
+        target.community,
+      );
+    }
+
+    // Write ONLY non-sensitive metadata to JSON
+    final payload = <String, dynamic>{
+      'version': 1,
+      'savedAt': DateTime.now().toUtc().toIso8601String(),
+      'pollIntervalSeconds': state.pollIntervalSeconds,
+      'syslogPort': state.syslogPort,
+      'targets': state.targets
+          .map(
+            (t) => {
+              'ipAddress': t.ipAddress,
+              'snmpPort': t.snmpPort,
+              if (t.customName != null && t.customName!.trim().isNotEmpty)
+                'customName': t.customName!.trim(),
+            },
+          )
+          .toList(),
+      if (state.baseline != null) 'baseline': state.baseline!.toJson(),
+    };
+
+    const encoder = JsonEncoder.withIndent('  ');
+    await file.writeAsString(encoder.convert(payload));
+  }
+
+  /// Loads the remembered rig from JSON and rehydrates SNMP community strings
+  /// from the OS credential vault. Returns `null` if no valid saved rig exists.
+  Future<SavedRigState?> loadRig() async {
+    final file = File(_filePath);
+    if (!await file.exists()) return null;
+
+    try {
+      final stat = await file.stat();
+      if (stat.size <= 0 || stat.size > maxRigFileBytes) return null;
+
+      final raw = await file.readAsString();
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) return null;
+
+      final rawTargets = decoded['targets'];
+      final targets = <SwitchTargetConfig>[];
+      if (rawTargets is List) {
+        for (final item in rawTargets) {
+          if (item is! Map) continue;
+          final ip = item['ipAddress']?.toString().trim() ?? '';
+          if (!SnmpParsers.isValidIpv4(ip)) continue;
+          final portRaw = (item['snmpPort'] is num)
+              ? (item['snmpPort'] as num).toInt()
+              : AppConstants.defaultSnmpPort;
+          final snmpPort = (portRaw >= 1 && portRaw <= 65535)
+              ? portRaw
+              : AppConstants.defaultSnmpPort;
+          final customName = item['customName']?.toString().trim();
+
+          final storedCommunity =
+              await _secretVault.read(communitySecretKey(ip));
+          final community =
+              (storedCommunity != null && storedCommunity.trim().isNotEmpty)
+                  ? storedCommunity.trim()
+                  : AppConstants.defaultCommunity;
+
+          targets.add(
+            SwitchTargetConfig(
+              ipAddress: ip,
+              community: community,
+              snmpPort: snmpPort,
+              customName: (customName != null && customName.isNotEmpty)
+                  ? customName
+                  : null,
+            ),
+          );
+        }
+      }
+
+      final rawPoll = (decoded['pollIntervalSeconds'] is num)
+          ? (decoded['pollIntervalSeconds'] as num).toInt()
+          : AppConstants.defaultPollIntervalSeconds;
+      final pollInterval = AppConstants.pollIntervalsSeconds.contains(rawPoll)
+          ? rawPoll
+          : AppConstants.defaultPollIntervalSeconds;
+
+      final rawSyslogPort = (decoded['syslogPort'] is num)
+          ? (decoded['syslogPort'] as num).toInt()
+          : AppConstants.unprivilegedSyslogPort;
+      final syslogPort = AppConstants.syslogPorts.contains(rawSyslogPort)
+          ? rawSyslogPort
+          : AppConstants.unprivilegedSyslogPort;
+
+      ShowBaseline? baseline;
+      if (decoded['baseline'] is Map<String, dynamic>) {
+        baseline = ShowBaseline.fromJson(
+          decoded['baseline'] as Map<String, dynamic>,
+        );
+      }
+
+      if (targets.isEmpty && baseline == null) return null;
+
+      return SavedRigState(
+        targets: targets,
+        pollIntervalSeconds: pollInterval,
+        syslogPort: syslogPort,
+        baseline: baseline,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Removes a single switch's community secret from the OS credential vault.
+  Future<void> deleteSwitchSecret(String ipAddress) async {
+    await _secretVault.delete(communitySecretKey(ipAddress));
+  }
+
+  /// Clears the saved rig JSON file and removes all stored switch secrets.
+  Future<void> clearSavedRig(List<String> switchIps) async {
+    for (final ip in switchIps) {
+      await _secretVault.delete(communitySecretKey(ip));
+    }
+    final file = File(_filePath);
+    if (await file.exists()) {
+      await file.delete();
+    }
+  }
+}
