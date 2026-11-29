@@ -1,0 +1,747 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+
+import '../../core/constants.dart';
+import '../../data/repositories/monitor_repository.dart';
+import '../../data/services/baseline_service.dart';
+import '../../data/services/demo_rig_generator.dart';
+import '../../data/services/network_adapter_service.dart';
+import '../../data/services/report_export_service.dart';
+import '../../data/services/snmp/snmp_poller_service.dart';
+import '../../data/services/syslog/syslog_listener_service.dart';
+import '../../data/services/syslog/syslog_port_correlator.dart';
+import '../../domain/models/connected_port_device.dart';
+import '../../domain/models/launch_adapter_config.dart';
+import '../../domain/models/monitored_switch.dart';
+import '../../domain/models/network_adapter_info.dart';
+import '../../domain/models/show_baseline.dart';
+import '../../domain/models/switch_port_telemetry.dart';
+import '../../domain/models/syslog_event.dart';
+import '../../domain/models/triage_alert.dart';
+
+/// Primary workspace view tabs (Tier 3).
+enum MonitorViewMode {
+  faceplateGrid,
+  alertsTimeline,
+  connectedDevices,
+}
+
+/// Flattened row model for the Connected Devices Table view.
+class ConnectedDeviceRow {
+  const ConnectedDeviceRow({
+    required this.switchIp,
+    required this.switchName,
+    required this.port,
+    required this.device,
+  });
+
+  final String switchIp;
+  final String switchName;
+  final SwitchPortTelemetry port;
+  final ConnectedPortDevice device;
+}
+
+/// Main MVVM ViewModel managing Show Scout polling, switches, alerts,
+/// filtering, Demo Mode, SharedDeviceDatabase sync, and Tier 5 selection.
+class MonitorViewModel extends ChangeNotifier {
+  MonitorViewModel({
+    MonitorRepository? repository,
+    NetworkAdapterService? adapterService,
+    SyslogListener? syslogListener,
+    SyslogPortCorrelator? syslogCorrelator,
+    BaselineService? baselineService,
+    this.initialAdapterConfig,
+    bool autoLoadAdapters = true,
+  }) : _repository = repository ?? MonitorRepository(),
+       _adapterService = adapterService ?? const NetworkAdapterService(),
+       _syslogListener = syslogListener ?? SyslogListenerService(),
+       _syslogCorrelator = syslogCorrelator ?? SyslogPortCorrelator(),
+       _baselineService = baselineService ?? const BaselineService() {
+    _dbSub = _repository.database.onDatabaseChanged.listen((_) {
+      _refreshDeviceNamesFromDb();
+    });
+    _syslogSub = _syslogListener.onEvent.listen(ingestSyslogEvent);
+    if (autoLoadAdapters) {
+      unawaited(refreshAdapters());
+    }
+  }
+
+  final MonitorRepository _repository;
+  final NetworkAdapterService _adapterService;
+  final SyslogListener _syslogListener;
+  final SyslogPortCorrelator _syslogCorrelator;
+  final BaselineService _baselineService;
+  final LaunchAdapterConfig? initialAdapterConfig;
+
+  StreamSubscription<void>? _dbSub;
+  StreamSubscription<SyslogEvent>? _syslogSub;
+  Timer? _pollTimer;
+  bool _disposed = false;
+
+  // --- Adapter & Polling Controls ---
+  List<NetworkAdapterInfo> _adapters = const [NetworkAdapterInfo.all];
+  NetworkAdapterInfo _selectedAdapter = NetworkAdapterInfo.all;
+  int _pollIntervalSeconds = AppConstants.defaultPollIntervalSeconds;
+  int _syslogPort = AppConstants.unprivilegedSyslogPort;
+  bool _isMonitoring = false;
+  bool _isPollingNow = false;
+  bool _isDemoMode = false;
+  bool _isDiscovering = false;
+  String? _lastError;
+  String? _fixCommand;
+
+  // --- Core Telemetry State ---
+  final List<SwitchTargetConfig> _targets = [];
+  List<MonitoredSwitch> _switches = [];
+  List<TriageAlert> _alerts = [];
+  final Map<String, TriageAlert> _syslogAlertsByKey = {};
+  final List<SyslogEvent> _syslogEvents = [];
+  ShowBaseline? _baseline;
+  List<BaselineDriftItem> _baselineDrifts = [];
+  bool _showGuidedTour = false;
+
+  // --- Filters & View Mode ---
+  MonitorViewMode _viewMode = MonitorViewMode.faceplateGrid;
+  bool _onlyIssuesFilter = false;
+  String _searchQuery = '';
+
+  // --- Tier 5 Inspector Selection ---
+  String? _selectedSwitchIp;
+  int? _selectedPortNumber;
+  bool _inspectorExpanded = true;
+
+  // --- Getters ---
+  MonitorRepository get repository => _repository;
+  List<NetworkAdapterInfo> get adapters => List.unmodifiable(_adapters);
+  NetworkAdapterInfo get selectedAdapter => _selectedAdapter;
+  int get pollIntervalSeconds => _pollIntervalSeconds;
+  int get syslogPort => _syslogPort;
+  bool get isSyslogListening => _syslogListener.isListening;
+  bool get isMonitoring => _isMonitoring;
+  bool get isPollingNow => _isPollingNow;
+  bool get isDemoMode => _isDemoMode;
+  bool get isDiscovering => _isDiscovering;
+  String? get lastError => _lastError;
+  String? get fixCommand => _fixCommand;
+
+  List<MonitoredSwitch> get switches => List.unmodifiable(_switches);
+  List<TriageAlert> get alerts => List.unmodifiable(_alerts);
+  List<SyslogEvent> get syslogEvents => List.unmodifiable(_syslogEvents);
+  ShowBaseline? get baseline => _baseline;
+  bool get isBaselineLocked => _baseline != null;
+  List<BaselineDriftItem> get baselineDrifts =>
+      List.unmodifiable(_baselineDrifts);
+  int get baselineDriftCount => _baselineDrifts.length;
+  bool get showGuidedTour => _showGuidedTour;
+
+  MonitorViewMode get viewMode => _viewMode;
+  bool get onlyIssuesFilter => _onlyIssuesFilter;
+  String get searchQuery => _searchQuery;
+
+  bool get inspectorExpanded => _inspectorExpanded;
+  String? get selectedSwitchIp => _selectedSwitchIp;
+  int? get selectedPortNumber => _selectedPortNumber;
+
+  int get onlineSwitchCount => _switches.where((s) => s.isOnline).length;
+  int get criticalAlertCount =>
+      _alerts.where((a) => a.severity == AlertSeverity.critical).length;
+  int get warningAlertCount =>
+      _alerts.where((a) => a.severity == AlertSeverity.warning).length;
+
+  MonitoredSwitch? get selectedSwitch {
+    if (_selectedSwitchIp == null) return null;
+    for (final sw in _switches) {
+      if (sw.ipAddress == _selectedSwitchIp) return sw;
+    }
+    return null;
+  }
+
+  SwitchPortTelemetry? get selectedPort {
+    final sw = selectedSwitch;
+    if (sw == null || _selectedPortNumber == null) return null;
+    for (final p in sw.ports) {
+      if (p.portNumber == _selectedPortNumber) return p;
+    }
+    return null;
+  }
+
+  /// Switches filtered by the Tier 3 search query and "Errors / Warnings Only" chip.
+  List<MonitoredSwitch> get filteredSwitches {
+    final q = _searchQuery.trim().toLowerCase();
+    return _switches.where((sw) {
+      if (_onlyIssuesFilter && !sw.hasCriticalIssue && !sw.hasWarningIssue) {
+        return false;
+      }
+      if (q.isEmpty) return true;
+      if (sw.friendlyName.toLowerCase().contains(q) ||
+          sw.ipAddress.toLowerCase().contains(q) ||
+          sw.vendorModel.toLowerCase().contains(q) ||
+          (sw.sysName?.toLowerCase().contains(q) ?? false)) {
+        return true;
+      }
+      for (final p in sw.ports) {
+        if (p.portName.toLowerCase().contains(q) ||
+            (p.portAlias?.toLowerCase().contains(q) ?? false) ||
+            'vlan ${p.nativeVlan}'.contains(q) ||
+            '${p.nativeVlan}' == q ||
+            (p.lldpNeighborName?.toLowerCase().contains(q) ?? false)) {
+          return true;
+        }
+        for (final d in p.connectedDevices) {
+          if (d.displayName.toLowerCase().contains(q) ||
+              d.macAddress.toLowerCase().contains(q) ||
+              d.vendor.toLowerCase().contains(q) ||
+              (d.ipAddress?.toLowerCase().contains(q) ?? false)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }).toList();
+  }
+
+  /// Alerts filtered by search query.
+  List<TriageAlert> get filteredAlerts {
+    final q = _searchQuery.trim().toLowerCase();
+    if (q.isEmpty) return List.unmodifiable(_alerts);
+    return _alerts.where((a) {
+      return a.headline.toLowerCase().contains(q) ||
+          a.switchName.toLowerCase().contains(q) ||
+          a.switchIp.toLowerCase().contains(q) ||
+          a.showImpact.toLowerCase().contains(q) ||
+          a.whatToCheck.toLowerCase().contains(q) ||
+          (a.portName?.toLowerCase().contains(q) ?? false) ||
+          (a.deviceName?.toLowerCase().contains(q) ?? false);
+    }).toList();
+  }
+
+  /// Flattened connected devices across all switches, respecting Tier 3 filters.
+  List<ConnectedDeviceRow> get filteredConnectedDevices {
+    final q = _searchQuery.trim().toLowerCase();
+    final rows = <ConnectedDeviceRow>[];
+    for (final sw in _switches) {
+      for (final p in sw.ports) {
+        if (_onlyIssuesFilter &&
+            p.healthState != PortHealthState.warning &&
+            p.healthState != PortHealthState.critical) {
+          continue;
+        }
+        for (final d in p.connectedDevices) {
+          if (q.isNotEmpty) {
+            final matches = d.displayName.toLowerCase().contains(q) ||
+                d.macAddress.toLowerCase().contains(q) ||
+                d.vendor.toLowerCase().contains(q) ||
+                (d.ipAddress?.toLowerCase().contains(q) ?? false) ||
+                sw.friendlyName.toLowerCase().contains(q) ||
+                p.portName.toLowerCase().contains(q) ||
+                '${d.vlanId ?? p.nativeVlan}' == q ||
+                'vlan ${d.vlanId ?? p.nativeVlan}'.contains(q);
+            if (!matches) continue;
+          }
+          rows.add(
+            ConnectedDeviceRow(
+              switchIp: sw.ipAddress,
+              switchName: sw.friendlyName,
+              port: p,
+              device: d,
+            ),
+          );
+        }
+      }
+    }
+    return rows;
+  }
+
+  // --- Adapter Management ---
+  Future<void> refreshAdapters() async {
+    final list = await _adapterService.getAvailableAdapters();
+    if (_disposed) return;
+    _adapters = list.isEmpty ? const [NetworkAdapterInfo.all] : list;
+
+    if (initialAdapterConfig != null &&
+        initialAdapterConfig!.hasOverride &&
+        _selectedAdapter == NetworkAdapterInfo.all) {
+      final matched = initialAdapterConfig!.matchAdapter(_adapters);
+      if (matched != null) {
+        _selectedAdapter = matched;
+      }
+    } else if (!_adapters.contains(_selectedAdapter)) {
+      _selectedAdapter = _adapters.first;
+    }
+    _safeNotify();
+  }
+
+  void selectAdapter(NetworkAdapterInfo adapter) {
+    if (_selectedAdapter == adapter) return;
+    _selectedAdapter = adapter;
+    _safeNotify();
+  }
+
+  void setPollInterval(int seconds) {
+    if (_pollIntervalSeconds == seconds) return;
+    _pollIntervalSeconds = seconds;
+    if (_isMonitoring) {
+      _restartPollTimer();
+    }
+    _safeNotify();
+  }
+
+  // --- View & Filter Actions ---
+  void setViewMode(MonitorViewMode mode) {
+    if (_viewMode == mode) return;
+    _viewMode = mode;
+    _safeNotify();
+  }
+
+  void setOnlyIssuesFilter(bool value) {
+    if (_onlyIssuesFilter == value) return;
+    _onlyIssuesFilter = value;
+    _safeNotify();
+  }
+
+  void setSearchQuery(String query) {
+    if (_searchQuery == query) return;
+    _searchQuery = query;
+    _safeNotify();
+  }
+
+  void selectSwitchPort(String switchIp, {int? portNumber}) {
+    _selectedSwitchIp = switchIp;
+    _selectedPortNumber = portNumber;
+    _inspectorExpanded = true;
+    _safeNotify();
+  }
+
+  void toggleInspectorExpanded() {
+    _inspectorExpanded = !_inspectorExpanded;
+    _safeNotify();
+  }
+
+  void clearError() {
+    _lastError = null;
+    _fixCommand = null;
+    _safeNotify();
+  }
+
+  void clearAlerts() {
+    _alerts = [];
+    _syslogAlertsByKey.clear();
+    _syslogCorrelator.resetFlapHistory();
+    _safeNotify();
+  }
+
+  /// Sets the UDP Syslog listener port (`5140` or `514`) and restarts the
+  /// listener if currently active.
+  Future<void> setSyslogPort(int port) async {
+    if (_syslogPort == port) return;
+    _syslogPort = port;
+    _safeNotify();
+    if (_syslogListener.isListening) {
+      await startSyslogListener();
+    }
+  }
+
+  /// Binds the embedded UDP Syslog listener on the selected adapter & port.
+  Future<void> startSyslogListener() async {
+    try {
+      await _syslogListener.start(
+        bindAddress: _selectedAdapter.ipAddress,
+        port: _syslogPort,
+      );
+      _lastError = null;
+      _fixCommand = null;
+    } on SyslogBindException catch (e) {
+      _lastError = e.message;
+      _fixCommand = e.fixCommand;
+    } catch (e) {
+      _lastError = 'Syslog listener error: $e';
+      _fixCommand = null;
+    }
+    _safeNotify();
+  }
+
+  Future<void> stopSyslogListener() async {
+    await _syslogListener.stop();
+    _safeNotify();
+  }
+
+  /// Correlates an incoming [SyslogEvent] against the monitored switches,
+  /// appends it to the live Syslog buffer, and merges any triage alert.
+  void ingestSyslogEvent(SyslogEvent rawEvent) {
+    if (_disposed) return;
+    final result = _syslogCorrelator.correlate(rawEvent, _switches);
+    _syslogEvents.insert(0, result.event);
+    if (_syslogEvents.length > AppConstants.maxSyslogEventsRetained) {
+      _syslogEvents.removeRange(
+        AppConstants.maxSyslogEventsRetained,
+        _syslogEvents.length,
+      );
+    }
+    if (result.alert != null) {
+      _syslogAlertsByKey[result.alert!.dedupeKey] = result.alert!;
+      _rebuildAlerts();
+    }
+    _safeNotify();
+  }
+
+  /// Returns Syslog events filtered for a specific switch (and optional port).
+  List<SyslogEvent> syslogEventsForSwitch(
+    String switchIp, {
+    int? portNumber,
+  }) {
+    return _syslogEvents.where((e) {
+      final matchesSwitch =
+          e.matchedSwitchIp == switchIp || e.sourceIp == switchIp;
+      if (!matchesSwitch) return false;
+      if (portNumber != null && e.normalizedPortNumber != null) {
+        return e.normalizedPortNumber == portNumber;
+      }
+      return true;
+    }).toList();
+  }
+
+  void toggleBaselineLock() {
+    if (_baseline != null) {
+      _baseline = null;
+      _baselineDrifts = [];
+    } else if (_switches.isNotEmpty) {
+      _baseline = ShowBaseline.capture(_switches);
+      _baselineDrifts = [];
+    }
+    _rebuildAlerts();
+    _safeNotify();
+  }
+
+  /// Exports the currently locked [ShowBaseline] as formatted JSON, or `null`.
+  String? exportBaselineJson() {
+    if (_baseline == null) return null;
+    return _baselineService.toJsonString(_baseline!);
+  }
+
+  /// Imports a previously saved JSON baseline and immediately computes drift.
+  bool importBaselineJson(String rawJson) {
+    final parsed = _baselineService.fromJsonString(rawJson);
+    if (parsed == null) return false;
+    _baseline = parsed;
+    _rebuildAlerts();
+    _safeNotify();
+    return true;
+  }
+
+  /// Returns baseline drift items filtered for a specific switch (and optional port).
+  List<BaselineDriftItem> baselineDriftsForSwitch(
+    String switchIp, {
+    int? portNumber,
+  }) {
+    return _baselineDrifts.where((d) {
+      if (d.switchIp != switchIp) return false;
+      if (portNumber != null && d.portNumber != null) {
+        return d.portNumber == portNumber;
+      }
+      return true;
+    }).toList();
+  }
+
+  /// Injects a simulated live-show fault during Demo Mode.
+  void injectDemoFault(DemoFaultType fault) {
+    if (!_isDemoMode || _switches.isEmpty) return;
+    final res = DemoRigGenerator.injectFault(_switches, fault);
+    _switches = res.switches;
+    if (res.syslogEvent != null) {
+      ingestSyslogEvent(res.syslogEvent!);
+    }
+    _rebuildAlerts();
+    _safeNotify();
+  }
+
+  /// Resets the Demo festival rig back to its clean initial state.
+  void resetDemoRig() {
+    if (!_isDemoMode) return;
+    enterDemoMode(startTour: false);
+  }
+
+  void openGuidedTour() {
+    _showGuidedTour = true;
+    _safeNotify();
+  }
+
+  void dismissGuidedTour() {
+    if (!_showGuidedTour) return;
+    _showGuidedTour = false;
+    _safeNotify();
+  }
+
+  // --- Switch Management ---
+  Future<void> addSwitch(SwitchTargetConfig target) async {
+    if (_isDemoMode) {
+      exitDemoMode();
+    }
+    final existingIdx =
+        _targets.indexWhere((t) => t.ipAddress == target.ipAddress);
+    if (existingIdx >= 0) {
+      _targets[existingIdx] = target;
+    } else {
+      _targets.add(target);
+    }
+    _lastError = null;
+    _safeNotify();
+    await pollAllSwitches();
+  }
+
+  void removeSwitch(String ipAddress) {
+    _targets.removeWhere((t) => t.ipAddress == ipAddress);
+    _switches = _switches.where((s) => s.ipAddress != ipAddress).toList();
+    _alerts = _alerts.where((a) => a.switchIp != ipAddress).toList();
+    if (_selectedSwitchIp == ipAddress) {
+      _selectedSwitchIp = null;
+      _selectedPortNumber = null;
+    }
+    _safeNotify();
+  }
+
+  Future<List<DiscoveredSwitchCandidate>> discoverSwitches({
+    String community = AppConstants.defaultCommunity,
+    int snmpPort = AppConstants.defaultSnmpPort,
+  }) async {
+    _isDiscovering = true;
+    _lastError = null;
+    _safeNotify();
+    try {
+      return await _repository.discoverSwitchesFromArp(
+        community: community,
+        snmpPort: snmpPort,
+      );
+    } catch (e) {
+      _lastError = 'Switch discovery failed: $e';
+      return const [];
+    } finally {
+      _isDiscovering = false;
+      _safeNotify();
+    }
+  }
+
+  // --- Monitoring Loop ---
+  Future<void> startMonitoring() async {
+    if (_isMonitoring) return;
+    if (!_isDemoMode && _targets.isEmpty) {
+      _lastError =
+          'No switches configured. Click "Add Switch" or "Demo" to load a sample festival rig.';
+      _fixCommand = null;
+      _safeNotify();
+      return;
+    }
+    _lastError = null;
+    _fixCommand = null;
+    _isMonitoring = true;
+    _safeNotify();
+
+    if (!_isDemoMode) {
+      await startSyslogListener();
+    }
+    await pollAllSwitches();
+    _restartPollTimer();
+  }
+
+  void stopMonitoring() {
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    unawaited(_syslogListener.stop());
+    if (_isMonitoring) {
+      _isMonitoring = false;
+      _safeNotify();
+    }
+  }
+
+  void _restartPollTimer() {
+    _pollTimer?.cancel();
+    _pollTimer = Timer.periodic(
+      Duration(seconds: _pollIntervalSeconds),
+      (_) => unawaited(pollAllSwitches()),
+    );
+  }
+
+  Future<void> pollAllSwitches() async {
+    if (_isPollingNow || _disposed) return;
+    _isPollingNow = true;
+    _safeNotify();
+
+    try {
+      if (_isDemoMode) {
+        _switches = DemoRigGenerator.advanceSimulation(
+          _switches,
+          intervalSeconds: _pollIntervalSeconds,
+        );
+        _rebuildAlerts();
+        return;
+      }
+
+      if (_targets.isEmpty) return;
+      final previousByIp = {for (final s in _switches) s.ipAddress: s};
+      final results = await Future.wait(
+        _targets.map(
+          (t) => _repository.pollSwitch(t, previousState: previousByIp[t.ipAddress]),
+        ),
+      );
+      if (_disposed) return;
+      _switches = results;
+      _rebuildAlerts();
+    } finally {
+      _isPollingNow = false;
+      _safeNotify();
+    }
+  }
+
+  void _rebuildAlerts() {
+    final generated = <TriageAlert>[];
+    for (final sw in _switches) {
+      generated.addAll(_repository.evaluateSwitchAlerts(sw));
+    }
+    generated.addAll(_syslogAlertsByKey.values);
+    if (_baseline != null) {
+      _baselineDrifts = _baselineService.diff(_baseline!, _switches);
+      for (final drift in _baselineDrifts) {
+        generated.add(drift.alert);
+      }
+    } else {
+      _baselineDrifts = [];
+    }
+    generated.sort((a, b) {
+      final sevCmp = a.severity.index.compareTo(b.severity.index);
+      if (sevCmp != 0) return sevCmp;
+      return b.timestamp.compareTo(a.timestamp);
+    });
+    _alerts = generated;
+  }
+
+  // --- Demo Mode (with auto-clear on exit) ---
+  void toggleDemoMode() {
+    if (_isDemoMode) {
+      exitDemoMode();
+    } else {
+      enterDemoMode();
+    }
+  }
+
+  void enterDemoMode({bool startTour = false}) {
+    stopMonitoring();
+    _isDemoMode = true;
+    _lastError = null;
+    _fixCommand = null;
+    _baseline = null;
+    _baselineDrifts = [];
+    _syslogEvents.clear();
+    _syslogAlertsByKey.clear();
+    _syslogCorrelator.resetFlapHistory();
+    _switches = DemoRigGenerator.createFestivalRig(
+      resolveName: (mac, fallback) {
+        final saved = _repository.database.getDeviceByMac(mac);
+        if (saved != null && saved.hasCustomName) return saved.name;
+        return fallback;
+      },
+    );
+    for (final ev in DemoRigGenerator.createDemoSyslogEvents()) {
+      final res = _syslogCorrelator.correlate(ev, _switches);
+      _syslogEvents.insert(0, res.event);
+      if (res.alert != null) {
+        _syslogAlertsByKey[res.alert!.dedupeKey] = res.alert!;
+      }
+    }
+    _rebuildAlerts();
+    if (_switches.isNotEmpty) {
+      _selectedSwitchIp = _switches.first.ipAddress;
+      _selectedPortNumber = _switches.first.ports.isNotEmpty
+          ? _switches.first.ports.first.portNumber
+          : null;
+    }
+    _isMonitoring = true;
+    _showGuidedTour = startTour;
+    _restartPollTimer();
+    _safeNotify();
+  }
+
+  void exitDemoMode() {
+    stopMonitoring();
+    _isDemoMode = false;
+    _showGuidedTour = false;
+    _switches = [];
+    _alerts = [];
+    _syslogEvents.clear();
+    _syslogAlertsByKey.clear();
+    _syslogCorrelator.resetFlapHistory();
+    _baseline = null;
+    _baselineDrifts = [];
+    _selectedSwitchIp = null;
+    _selectedPortNumber = null;
+    _viewMode = MonitorViewMode.faceplateGrid;
+    _safeNotify();
+  }
+
+  // --- Cross-Suite Device Rename ---
+  void renameDevice({
+    required String mac,
+    required String newName,
+    String? vendor,
+    String? deviceType,
+    String? notes,
+  }) {
+    _repository.renameDevice(
+      mac: mac,
+      newName: newName,
+      vendor: vendor,
+      deviceType: deviceType,
+      notes: notes,
+    );
+    _refreshDeviceNamesFromDb();
+  }
+
+  void _refreshDeviceNamesFromDb() {
+    if (_switches.isEmpty || _disposed) return;
+    _switches = _switches.map((sw) {
+      final updatedPorts = sw.ports.map((p) {
+        if (p.connectedDevices.isEmpty) return p;
+        final updatedDevices = p.connectedDevices.map((d) {
+          final saved = _repository.database.getDeviceByMac(d.macAddress);
+          if (saved != null && saved.name.trim().isNotEmpty) {
+            return d.copyWith(
+              displayName: saved.name,
+              vendor: saved.vendor ?? d.vendor,
+              deviceType: saved.deviceType ?? d.deviceType,
+              hasCustomName: saved.hasCustomName,
+            );
+          }
+          return d;
+        }).toList();
+        return p.copyWith(connectedDevices: updatedDevices);
+      }).toList();
+      return sw.copyWith(ports: updatedPorts);
+    }).toList();
+    _rebuildAlerts();
+    _safeNotify();
+  }
+
+  // --- Export Helpers ---
+  String exportMarkdownReport() =>
+      ReportExportService.toMarkdown(switches: _switches, alerts: _alerts);
+
+  String exportCsvReport() => ReportExportService.toCsv(switches: _switches);
+
+  String exportJsonReport() =>
+      ReportExportService.toJsonString(switches: _switches, alerts: _alerts);
+
+  void _safeNotify() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _pollTimer?.cancel();
+    _dbSub?.cancel();
+    _syslogSub?.cancel();
+    _syslogListener.dispose();
+    super.dispose();
+  }
+}
