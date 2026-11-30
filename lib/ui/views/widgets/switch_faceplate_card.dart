@@ -6,6 +6,7 @@ import '../../../core/constants.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../domain/models/monitored_switch.dart';
 import '../../../domain/models/switch_port_telemetry.dart';
+import '../../../domain/models/triage_alert.dart';
 
 /// Visual rack switch faceplate card for Tier 4 Rack Faceplate Grid.
 class SwitchFaceplateCard extends StatelessWidget {
@@ -17,6 +18,7 @@ class SwitchFaceplateCard extends StatelessWidget {
     required this.onSelectSwitch,
     required this.onSelectPort,
     required this.onRemoveSwitch,
+    this.portSyslogAlerts = const {},
   });
 
   final MonitoredSwitch monitoredSwitch;
@@ -25,6 +27,7 @@ class SwitchFaceplateCard extends StatelessWidget {
   final VoidCallback onSelectSwitch;
   final void Function(int portNumber) onSelectPort;
   final VoidCallback onRemoveSwitch;
+  final Map<int, TriageAlert> portSyslogAlerts;
 
   @override
   Widget build(BuildContext context) {
@@ -191,6 +194,8 @@ class SwitchFaceplateCard extends StatelessWidget {
                                       port: p,
                                       isSelected: isSwitchSelected &&
                                           selectedPortNumber == p.portNumber,
+                                      syslogAlert:
+                                          portSyslogAlerts[p.portNumber],
                                       onTap: () => onSelectPort(p.portNumber),
                                     ),
                                   )
@@ -227,6 +232,8 @@ class SwitchFaceplateCard extends StatelessWidget {
                                         port: p,
                                         isSelected: isSwitchSelected &&
                                             selectedPortNumber == p.portNumber,
+                                        syslogAlert:
+                                            portSyslogAlerts[p.portNumber],
                                         onTap: () => onSelectPort(p.portNumber),
                                       ),
                                     )
@@ -374,15 +381,25 @@ class _PortTile extends StatelessWidget {
     required this.port,
     required this.isSelected,
     required this.onTap,
+    this.syslogAlert,
   });
 
   final SwitchPortTelemetry port;
   final bool isSelected;
   final VoidCallback onTap;
+  final TriageAlert? syslogAlert;
 
   @override
   Widget build(BuildContext context) {
-    final health = port.healthState;
+    var health = port.healthState;
+    if (syslogAlert != null) {
+      if (syslogAlert!.severity == AlertSeverity.critical) {
+        health = PortHealthState.critical;
+      } else if (syslogAlert!.severity == AlertSeverity.warning &&
+          health != PortHealthState.critical) {
+        health = PortHealthState.warning;
+      }
+    }
     final Color fillColor;
     final Color borderColor;
     final Color textColor;
@@ -422,6 +439,7 @@ class _PortTile extends StatelessWidget {
       if (port.opticalRxDbm != null)
         'Rx ${port.opticalRxDbm!.toStringAsFixed(1)} dBm',
       port.primaryDeviceLabel,
+      if (syslogAlert != null) 'Syslog: ${syslogAlert!.headline}',
     ];
 
     return Tooltip(

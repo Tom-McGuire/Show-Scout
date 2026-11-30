@@ -5,6 +5,7 @@ import 'dart:ui';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:network_suite_shared/network_suite_shared.dart';
 import 'package:provider/provider.dart';
 
 import '../../../core/theme/app_theme.dart';
@@ -51,6 +52,9 @@ class _MonitorMainScreenState extends State<MonitorMainScreen>
     if (mounted) {
       context.read<MonitorViewModel>().stopMonitoring();
     }
+    try {
+      SharedLogDatabase.instance.close();
+    } catch (_) {}
     return AppExitResponse.exit;
   }
 
@@ -320,6 +324,7 @@ class _MonitorMainScreenState extends State<MonitorMainScreen>
           monitoredSwitch: sw,
           isSwitchSelected: vm.selectedSwitchIp == sw.ipAddress,
           selectedPortNumber: vm.selectedPortNumber,
+          portSyslogAlerts: vm.portSyslogAlertsForSwitch(sw.ipAddress),
           onSelectSwitch: () => vm.selectSwitchPort(sw.ipAddress),
           onSelectPort: (portNum) =>
               vm.selectSwitchPort(sw.ipAddress, portNumber: portNum),

@@ -48,6 +48,11 @@ void main() {
     expect(find.text('STP ROOT'), findsOneWidget);
     expect(find.text('IGMP QUERIER'), findsOneWidget);
 
+    // Inspect DEVICE LOG tab on FOH Core Port 1 (auto-selected on Demo launch)
+    await tester.tap(find.textContaining('DEVICE LOG'));
+    await tester.pump();
+    expect(find.textContaining('Cue 42.5 GO executed'), findsOneWidget);
+
     // Inspect SWITCH SYSLOG FEED tab on Stage Left Rack
     await tester.tap(find.text('Stage Left Rack'));
     await tester.pump();

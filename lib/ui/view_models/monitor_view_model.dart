@@ -11,6 +11,7 @@ import '../../data/services/network_adapter_service.dart';
 import '../../data/services/report_export_service.dart';
 import '../../data/services/rig_persistence_service.dart';
 import '../../data/services/snmp/snmp_poller_service.dart';
+import '../../data/services/syslog/shared_syslog_tail_service.dart';
 import '../../data/services/syslog/syslog_listener_service.dart';
 import '../../data/services/syslog/syslog_port_correlator.dart';
 import '../../domain/models/connected_port_device.dart';
@@ -51,6 +52,7 @@ class MonitorViewModel extends ChangeNotifier {
     MonitorRepository? repository,
     NetworkAdapterService? adapterService,
     SyslogListener? syslogListener,
+    SharedSyslogTailService? sharedLogTail,
     SyslogPortCorrelator? syslogCorrelator,
     BaselineService? baselineService,
     NetDesignBridgeService? netDesignBridge,
@@ -61,6 +63,7 @@ class MonitorViewModel extends ChangeNotifier {
   }) : _repository = repository ?? MonitorRepository(),
        _adapterService = adapterService ?? const NetworkAdapterService(),
        _syslogListener = syslogListener ?? SyslogListenerService(),
+       _sharedLogTail = sharedLogTail ?? SharedSyslogTailService(),
        _syslogCorrelator = syslogCorrelator ?? SyslogPortCorrelator(),
        _baselineService = baselineService ?? const BaselineService(),
        _netDesignBridge = netDesignBridge ?? const NetDesignBridgeService(),
@@ -69,6 +72,7 @@ class MonitorViewModel extends ChangeNotifier {
       _refreshDeviceNamesFromDb();
     });
     _syslogSub = _syslogListener.onEvent.listen(ingestSyslogEvent);
+    _sharedLogSub = _sharedLogTail.onEvent.listen(ingestSyslogEvent);
     if (autoLoadAdapters) {
       unawaited(refreshAdapters());
     }
@@ -80,6 +84,7 @@ class MonitorViewModel extends ChangeNotifier {
   final MonitorRepository _repository;
   final NetworkAdapterService _adapterService;
   final SyslogListener _syslogListener;
+  final SharedSyslogTailService _sharedLogTail;
   final SyslogPortCorrelator _syslogCorrelator;
   final BaselineService _baselineService;
   final NetDesignBridgeService _netDesignBridge;
@@ -88,6 +93,7 @@ class MonitorViewModel extends ChangeNotifier {
 
   StreamSubscription<void>? _dbSub;
   StreamSubscription<SyslogEvent>? _syslogSub;
+  StreamSubscription<SyslogEvent>? _sharedLogSub;
   Timer? _pollTimer;
   bool _disposed = false;
 
@@ -129,7 +135,10 @@ class MonitorViewModel extends ChangeNotifier {
   NetworkAdapterInfo get selectedAdapter => _selectedAdapter;
   int get pollIntervalSeconds => _pollIntervalSeconds;
   int get syslogPort => _syslogPort;
-  bool get isSyslogListening => _syslogListener.isListening;
+  bool get isSyslogListening =>
+      _syslogListener.isListening || _sharedLogTail.isTailing;
+  bool get isSharedLogDbTailing => _sharedLogTail.isTailing;
+  bool get isSharedLogDbReady => _sharedLogTail.isDatabaseReady;
   bool get isMonitoring => _isMonitoring;
   bool get isPollingNow => _isPollingNow;
   bool get isDemoMode => _isDemoMode;
@@ -399,12 +408,14 @@ class MonitorViewModel extends ChangeNotifier {
     _safeNotify();
   }
 
-  /// Returns Syslog events filtered for a specific switch (and optional port).
+  /// Returns switch infrastructure Syslog events (excluding endpoint device logs)
+  /// filtered for a specific switch (and optional port).
   List<SyslogEvent> syslogEventsForSwitch(
     String switchIp, {
     int? portNumber,
   }) {
     return _syslogEvents.where((e) {
+      if (e.isDeviceLog) return false;
       final matchesSwitch =
           e.matchedSwitchIp == switchIp || e.sourceIp == switchIp;
       if (!matchesSwitch) return false;
@@ -413,6 +424,48 @@ class MonitorViewModel extends ChangeNotifier {
       }
       return true;
     }).toList();
+  }
+
+  /// Returns endpoint device logs reported by the device(s) plugged into
+  /// [switchIp] port [portNumber] (for the Tier 5 `DEVICE LOG` tab).
+  List<SyslogEvent> deviceLogsForPort(
+    String switchIp, {
+    int? portNumber,
+  }) {
+    return _syslogEvents.where((e) {
+      if (!e.isDeviceLog) return false;
+      if (e.matchedSwitchIp != switchIp) return false;
+      if (portNumber != null) {
+        return e.normalizedPortNumber == portNumber;
+      }
+      return true;
+    }).toList();
+  }
+
+  /// Returns active port-level Syslog triage alerts keyed by port number for
+  /// [switchIp], used to highlight affected ports on `SwitchFaceplateCard`.
+  Map<int, TriageAlert> portSyslogAlertsForSwitch(String switchIp) {
+    final map = <int, TriageAlert>{};
+    for (final alert in _syslogAlertsByKey.values) {
+      if (alert.switchIp != switchIp || alert.portNumber == null) continue;
+      final existing = map[alert.portNumber!];
+      if (existing == null ||
+          alert.severity.index < existing.severity.index) {
+        map[alert.portNumber!] = alert;
+      }
+    }
+    return map;
+  }
+
+  /// Starts tailing the shared `shared_logs.db` written by `Syslog-Server`.
+  Future<void> startSharedLogTailing() async {
+    await _sharedLogTail.start();
+    _safeNotify();
+  }
+
+  void stopSharedLogTailing() {
+    _sharedLogTail.stop();
+    _safeNotify();
   }
 
   void toggleBaselineLock() {
@@ -615,6 +668,9 @@ class MonitorViewModel extends ChangeNotifier {
     _safeNotify();
 
     if (!_isDemoMode) {
+      if (_sharedLogTail.isDatabaseReady) {
+        await _sharedLogTail.start();
+      }
       await startSyslogListener();
     }
     await pollAllSwitches();
@@ -624,6 +680,7 @@ class MonitorViewModel extends ChangeNotifier {
   void stopMonitoring() {
     _pollTimer?.cancel();
     _pollTimer = null;
+    _sharedLogTail.stop();
     unawaited(_syslogListener.stop());
     if (_isMonitoring) {
       _isMonitoring = false;
@@ -884,6 +941,8 @@ class MonitorViewModel extends ChangeNotifier {
     _pollTimer?.cancel();
     _dbSub?.cancel();
     _syslogSub?.cancel();
+    _sharedLogSub?.cancel();
+    _sharedLogTail.dispose();
     _syslogListener.dispose();
     super.dispose();
   }

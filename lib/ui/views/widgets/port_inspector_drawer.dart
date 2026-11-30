@@ -32,6 +32,12 @@ class _PortInspectorDrawerState extends State<PortInspectorDrawer> {
     final sw = vm.selectedSwitch;
     final port = vm.selectedPort;
 
+    final deviceLogCount = sw != null
+        ? vm
+            .deviceLogsForPort(sw.ipAddress, portNumber: port?.portNumber)
+            .length
+        : 0;
+
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -57,7 +63,13 @@ class _PortInspectorDrawerState extends State<PortInspectorDrawer> {
                       _tabButton(0, 'PORT & DEVICE'),
                       _tabButton(1, 'ERROR & TRAFFIC COUNTERS'),
                       _tabButton(2, 'SWITCH SYSLOG FEED'),
-                      _tabButton(3, 'BASELINE DIFF'),
+                      _tabButton(
+                        3,
+                        deviceLogCount > 0
+                            ? 'DEVICE LOG ($deviceLogCount)'
+                            : 'DEVICE LOG',
+                      ),
+                      _tabButton(4, 'BASELINE DIFF'),
                       const Spacer(),
                       Text(
                         port != null
@@ -96,6 +108,7 @@ class _PortInspectorDrawerState extends State<PortInspectorDrawer> {
                       0 => _buildPortAndDeviceTab(sw, port),
                       1 => _buildCountersTab(sw, port),
                       2 => _buildSwitchSyslogTab(vm, sw, port),
+                      3 => _buildDeviceLogTab(vm, sw, port),
                       _ => _buildBaselineDiffTab(vm, sw, port),
                     },
                   ),
@@ -144,7 +157,9 @@ class _PortInspectorDrawerState extends State<PortInspectorDrawer> {
               ),
               const SizedBox(width: 14),
               Text(
-                'Syslog: ${vm.syslogEvents.length} events (UDP :${vm.syslogPort})',
+                vm.isSharedLogDbTailing
+                    ? 'Syslog: ${vm.syslogEvents.length} (shared_logs.db live)'
+                    : 'Syslog: ${vm.syslogEvents.length} (UDP :${vm.syslogPort})',
                 style: TextStyle(
                   fontSize: 10,
                   fontFamily: 'monospace',
@@ -395,8 +410,10 @@ class _PortInspectorDrawerState extends State<PortInspectorDrawer> {
           SyslogEventCategory.hardwareFault => AppTheme.error,
           SyslogEventCategory.linkFlap ||
           SyslogEventCategory.linkDown ||
+          SyslogEventCategory.opticalWarn ||
           SyslogEventCategory.companionAlert => AppTheme.warning,
           SyslogEventCategory.linkUp => AppTheme.success,
+          SyslogEventCategory.deviceLog ||
           SyslogEventCategory.general => AppTheme.accent,
         };
 
@@ -457,6 +474,109 @@ class _PortInspectorDrawerState extends State<PortInspectorDrawer> {
                   fontSize: 10,
                   fontFamily: 'monospace',
                   color: AppTheme.textSecondary,
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildDeviceLogTab(
+    MonitorViewModel vm,
+    MonitoredSwitch sw,
+    SwitchPortTelemetry? port,
+  ) {
+    final logs = vm.deviceLogsForPort(
+      sw.ipAddress,
+      portNumber: port?.portNumber,
+    );
+    if (logs.isEmpty) {
+      final targetDesc = port != null
+          ? '${port.primaryDeviceLabel} on ${sw.friendlyName} ${port.portName}'
+          : 'connected devices on ${sw.friendlyName}';
+      return Center(
+        child: Text(
+          'No device Syslog messages reported by $targetDesc yet. '
+          'Device logs appear here automatically when endpoints send Syslog to Syslog-Server / Show Scout.',
+          textAlign: TextAlign.center,
+          style: TextStyle(fontSize: 12, color: AppTheme.textSecondary),
+        ),
+      );
+    }
+
+    return ListView.separated(
+      itemCount: logs.length,
+      separatorBuilder: (_, _) => Divider(height: 1, color: AppTheme.border),
+      itemBuilder: (_, index) {
+        final ev = logs[index];
+        final sevColor = ev.severity.code <= SyslogSeverity.error.code
+            ? AppTheme.error
+            : (ev.severity.code == SyslogSeverity.warning.code
+                ? AppTheme.warning
+                : AppTheme.accent);
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                _syslogTimeFmt.format(ev.receivedAt),
+                style: TextStyle(
+                  fontSize: 10,
+                  fontFamily: 'monospace',
+                  color: AppTheme.textMuted,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                decoration: BoxDecoration(
+                  color: sevColor.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(3),
+                ),
+                child: Text(
+                  ev.severity.label,
+                  style: TextStyle(
+                    fontSize: 9,
+                    fontFamily: 'monospace',
+                    fontWeight: FontWeight.w700,
+                    color: sevColor,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              if (ev.connectedDeviceName != null) ...[
+                Text(
+                  ev.connectedDeviceName!,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: AppTheme.textPrimary,
+                  ),
+                ),
+                const SizedBox(width: 6),
+              ],
+              if (ev.appName != null) ...[
+                Text(
+                  '[${ev.appName}]',
+                  style: TextStyle(
+                    fontSize: 10,
+                    fontFamily: 'monospace',
+                    color: AppTheme.textMuted,
+                  ),
+                ),
+                const SizedBox(width: 6),
+              ],
+              Expanded(
+                child: Text(
+                  ev.message,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontFamily: 'monospace',
+                    color: AppTheme.textPrimary,
+                  ),
                 ),
               ),
             ],

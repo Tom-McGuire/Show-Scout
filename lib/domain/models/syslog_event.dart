@@ -37,7 +37,9 @@ enum SyslogEventCategory {
   poeFault,
   stpChange,
   hardwareFault,
+  opticalWarn,
   companionAlert,
+  deviceLog,
   general;
 
   String get label => switch (this) {
@@ -47,29 +49,37 @@ enum SyslogEventCategory {
     SyslogEventCategory.poeFault => 'PoE FAULT',
     SyslogEventCategory.stpChange => 'STP / RING',
     SyslogEventCategory.hardwareFault => 'HARDWARE',
+    SyslogEventCategory.opticalWarn => 'OPTICAL / SFP',
     SyslogEventCategory.companionAlert => 'SUITE ALERT',
+    SyslogEventCategory.deviceLog => 'DEVICE LOG',
     SyslogEventCategory.general => 'SYSLOG',
   };
 }
 
-/// A parsed and port-correlated Syslog event from a switch or companion suite tool.
+/// A parsed and port-correlated Syslog event from a switch, connected endpoint
+/// device, or companion Network Suite tool (`shared_logs.db` or UDP).
 class SyslogEvent {
   const SyslogEvent({
     required this.id,
     required this.receivedAt,
     required this.sourceIp,
-    required this.sourcePort,
+    this.sourcePort = 0,
+    this.sourceMac,
     required this.facilityCode,
     required this.severity,
     required this.message,
     required this.rawPayload,
     this.hostname,
     this.appName,
+    this.ingestedBy,
+    this.parsedPortHint,
     this.matchedSwitchIp,
     this.matchedSwitchName,
     this.normalizedPortNumber,
     this.normalizedPortName,
     this.connectedDeviceName,
+    this.connectedDeviceMac,
+    this.isDeviceLog = false,
     this.category = SyslogEventCategory.general,
     this.plainEnglishSummary,
   });
@@ -78,12 +88,15 @@ class SyslogEvent {
   final DateTime receivedAt;
   final String sourceIp;
   final int sourcePort;
+  final String? sourceMac;
   final int facilityCode;
   final SyslogSeverity severity;
   final String message;
   final String rawPayload;
   final String? hostname;
   final String? appName;
+  final String? ingestedBy;
+  final String? parsedPortHint;
 
   // Correlated switch / port / device metadata
   final String? matchedSwitchIp;
@@ -91,6 +104,8 @@ class SyslogEvent {
   final int? normalizedPortNumber;
   final String? normalizedPortName;
   final String? connectedDeviceName;
+  final String? connectedDeviceMac;
+  final bool isDeviceLog;
   final SyslogEventCategory category;
   final String? plainEnglishSummary;
 
@@ -100,6 +115,8 @@ class SyslogEvent {
     int? normalizedPortNumber,
     String? normalizedPortName,
     String? connectedDeviceName,
+    String? connectedDeviceMac,
+    bool? isDeviceLog,
     SyslogEventCategory? category,
     String? plainEnglishSummary,
   }) {
@@ -108,17 +125,22 @@ class SyslogEvent {
       receivedAt: receivedAt,
       sourceIp: sourceIp,
       sourcePort: sourcePort,
+      sourceMac: sourceMac,
       facilityCode: facilityCode,
       severity: severity,
       message: message,
       rawPayload: rawPayload,
       hostname: hostname,
       appName: appName,
+      ingestedBy: ingestedBy,
+      parsedPortHint: parsedPortHint,
       matchedSwitchIp: matchedSwitchIp ?? this.matchedSwitchIp,
       matchedSwitchName: matchedSwitchName ?? this.matchedSwitchName,
       normalizedPortNumber: normalizedPortNumber ?? this.normalizedPortNumber,
       normalizedPortName: normalizedPortName ?? this.normalizedPortName,
       connectedDeviceName: connectedDeviceName ?? this.connectedDeviceName,
+      connectedDeviceMac: connectedDeviceMac ?? this.connectedDeviceMac,
+      isDeviceLog: isDeviceLog ?? this.isDeviceLog,
       category: category ?? this.category,
       plainEnglishSummary: plainEnglishSummary ?? this.plainEnglishSummary,
     );

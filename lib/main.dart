@@ -15,13 +15,19 @@ Future<void> main([List<String> args = const []]) async {
   WidgetsFlutterBinding.ensureInitialized();
   final launchAdapterConfig = LaunchAdapterConfig.fromArgs(args);
 
-  // Safely initialize shared device database (standalone resilient).
+  // Safely initialize shared device & log databases (standalone resilient).
   try {
     await SharedDeviceDatabase.instance.init();
     final mode = await SharedDeviceDatabase.instance.getThemeMode();
     AppTheme.applyThemeMode(mode);
   } catch (e) {
     debugPrint('Shared device database fallback: $e');
+  }
+
+  try {
+    await SharedLogDatabase.instance.init();
+  } catch (e) {
+    debugPrint('Shared log database fallback: $e');
   }
 
   runApp(ShowScoutApp(launchAdapterConfig: launchAdapterConfig));

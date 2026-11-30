@@ -829,6 +829,35 @@ class DemoRigGenerator {
         sourcePort: 514,
         receivedAt: now.subtract(const Duration(seconds: 5)),
       ),
+      // Connected endpoint device logs (populate the port's DEVICE LOG tab without raising network alarms)
+      SyslogMessageParser.parse(
+        raw:
+            '<134>Nov 29 08:04:42 FOH-Eos-Apex eos-show[812]: sACN Universe 1-16 active; Cue 42.5 GO executed (backup console synced)',
+        sourceIp: '10.10.10.11',
+        sourcePort: 514,
+        receivedAt: now.subtract(const Duration(seconds: 12)),
+      ),
+      SyslogMessageParser.parse(
+        raw:
+            '<133>Nov 29 08:04:44 FOH-Eos-Apex eos-show[812]: RDM discovery completed on DMX Gateways (0 fixture faults)',
+        sourceIp: '10.10.10.11',
+        sourcePort: 514,
+        receivedAt: now.subtract(const Duration(seconds: 6)),
+      ),
+      SyslogMessageParser.parse(
+        raw:
+            '<134>Nov 29 08:04:45 SL-Rio3224 dante-clock[104]: PTPv1/v2 Grandmaster locked (48 kHz, offset +42 ns)',
+        sourceIp: '10.10.20.31',
+        sourcePort: 514,
+        receivedAt: now.subtract(const Duration(seconds: 4)),
+      ),
+      SyslogMessageParser.parse(
+        raw:
+            '<134>Nov 29 08:04:46 SR-Brompton-SX40 tessera[301]: Genlock 59.94Hz locked; panel string 1-8 online (42°C)',
+        sourceIp: '10.10.30.61',
+        sourcePort: 514,
+        receivedAt: now.subtract(const Duration(seconds: 2)),
+      ),
     ];
   }
 
