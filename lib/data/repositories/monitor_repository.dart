@@ -70,7 +70,7 @@ class MonitorRepository {
   }) {
     final normalized = SharedDevice.normalizeMac(mac);
     final existing = _database.getDeviceByMac(normalized);
-    final now = DateTime.now();
+    final now = DateTime.now().toUtc();
     if (existing != null) {
       _database.updateDeviceDetails(
         normalized,
@@ -115,6 +115,7 @@ class MonitorRepository {
       // Sync IGMP Querier badge to shared_devices.db when bridge MAC is known.
       if (result.isIgmpQuerier && result.stpBridgeMac != null) {
         try {
+          final nowUtc = DateTime.now().toUtc();
           _database.upsertDevice(
             SharedDevice(
               macAddress: result.stpBridgeMac!,
@@ -122,10 +123,10 @@ class MonitorRepository {
               vendor: result.vendorModel,
               deviceType: DeviceCategory.switchDevice.key,
               sourceApp: AppConstants.sourceAppId,
-              createdAt: DateTime.now(),
-              updatedAt: DateTime.now(),
+              createdAt: nowUtc,
+              updatedAt: nowUtc,
               isIgmpQuerier: true,
-              lastQuerierSeen: DateTime.now(),
+              lastQuerierSeen: nowUtc,
               igmpQuerierVersion: 'IGMPv2',
             ),
           );
@@ -162,9 +163,10 @@ class MonitorRepository {
     final uniqueHosts = <String, String>{};
     for (final entry in entries) {
       if (ArpCacheParser.isValidIpv4(entry.ipAddress) &&
-          !entry.ipAddress.endsWith('.255') &&
-          !entry.ipAddress.startsWith('224.') &&
-          !entry.ipAddress.startsWith('239.')) {
+          !ArpCacheParser.isIgnoredBroadcastOrMulticast(
+            entry.ipAddress,
+            entry.macAddress,
+          )) {
         uniqueHosts[entry.ipAddress] = entry.macAddress;
       }
     }

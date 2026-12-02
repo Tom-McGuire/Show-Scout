@@ -11,7 +11,7 @@ void main() {
 
   setUp(() async {
     AppTheme.isDark = true;
-    db = SharedDeviceDatabase();
+    db = SharedDeviceDatabase(notifyThrottleDuration: Duration.zero);
     await db.init(dbPath: ':memory:');
   });
 

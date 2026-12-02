@@ -13,9 +13,9 @@ void main() {
   late SharedLogDatabase logDb;
 
   setUp(() async {
-    deviceDb = SharedDeviceDatabase();
+    deviceDb = SharedDeviceDatabase(notifyThrottleDuration: Duration.zero);
     await deviceDb.init(dbPath: ':memory:');
-    logDb = SharedLogDatabase();
+    logDb = SharedLogDatabase(notifyThrottleDuration: Duration.zero);
     await logDb.init(dbPath: ':memory:');
   });
 
