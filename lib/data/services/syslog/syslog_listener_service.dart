@@ -45,7 +45,7 @@ class SyslogMessageParser {
   static const int maxPayloadChars = 65536;
 
   static final RegExp _rfc5424Pattern = RegExp(
-    r'^<(\d{1,3})>1\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)(?:\s+(\[.*?\]|-))?(?:\s+(.*))?$',
+    r'^<(\d{1,3})>1\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)(?:\s+((?:\[(?:\\\]|[^\]])*\])+|-))?(?:\s+(.*))?$',
     dotAll: true,
   );
 
@@ -99,11 +99,11 @@ class SyslogMessageParser {
     if (m5424 != null) {
       final pri = int.tryParse(m5424.group(1) ?? '');
       if (pri != null && pri >= 0 && pri <= 191) {
-        final sd = m5424.group(7);
-        final msgBody = m5424.group(8) ?? '';
-        final effectiveMsg = (sd != null && sd != '-' && !sd.startsWith('['))
-            ? '$sd $msgBody'
-            : msgBody;
+        var msgBody = m5424.group(8) ?? '';
+        // Strip RFC 5424 UTF-8 BOM prefix if present before sanitizing
+        if (msgBody.startsWith('\uFEFF')) {
+          msgBody = msgBody.substring(1);
+        }
         return SyslogEvent(
           id: eventId,
           receivedAt: ts,
@@ -113,7 +113,7 @@ class SyslogMessageParser {
           severity: SyslogSeverity.fromCode(pri & 0x07),
           hostname: _sanitizeNullable(m5424.group(3)),
           appName: _sanitizeNullable(m5424.group(4)),
-          message: sanitizeDisplay(effectiveMsg.trim()),
+          message: sanitizeDisplay(msgBody.trim()),
           rawPayload: sanitizeDisplay(boundedRaw),
         );
       }
@@ -215,7 +215,7 @@ class SyslogListenerService implements SyslogListener {
       final addr = bindAddress == '0.0.0.0'
           ? InternetAddress.anyIPv4
           : InternetAddress(bindAddress);
-      _socket = await RawDatagramSocket.bind(addr, port, reuseAddress: true);
+      _socket = await RawDatagramSocket.bind(addr, port, reuseAddress: false);
       _boundPort = _socket!.port;
 
       _socket!.listen(

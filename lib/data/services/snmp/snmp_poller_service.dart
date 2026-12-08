@@ -108,6 +108,52 @@ class SnmpPollerService implements SnmpPoller {
     }
   }
 
+  Future<Map<int, int>> _walkIntMap(Snmp session, String baseOid) async {
+    final result = <int, int>{};
+    await _safeWalk(session, baseOid, (oidStr, vb) {
+      final idx = int.tryParse(oidStr.split('.').last);
+      final val = SnmpParsers.parseNonNegativeInt(vb.value);
+      if (idx != null && val != null) result[idx] = val;
+    });
+    return result;
+  }
+
+  Future<Map<int, String>> _walkStringMap(Snmp session, String baseOid) async {
+    final result = <int, String>{};
+    await _safeWalk(session, baseOid, (oidStr, vb) {
+      final idx = int.tryParse(oidStr.split('.').last);
+      final val = vb.value?.toString().trim() ?? '';
+      if (idx != null && val.isNotEmpty) result[idx] = val;
+    });
+    return result;
+  }
+
+  static ({int group, int port})? _parsePoeGroupPort(String oidStr) {
+    final parts = oidStr.split('.');
+    if (parts.length < 2) return null;
+    final group = int.tryParse(parts[parts.length - 2]);
+    final port = int.tryParse(parts.last);
+    if (group == null || port == null || port <= 0) return null;
+    return (group: group, port: port);
+  }
+
+  static final RegExp _vlanIfNameRegex = RegExp(
+    r'^(?:vlan|vl)\s*[-_]?(\d+)$',
+    caseSensitive: false,
+  );
+
+  static int _resolveIgmpVlanId(int rawIndex, Map<int, String> ifIndexToName) {
+    final ifName = ifIndexToName[rawIndex];
+    if (ifName != null) {
+      final match = _vlanIfNameRegex.firstMatch(ifName.trim());
+      if (match != null) {
+        final parsed = int.tryParse(match.group(1) ?? '');
+        if (parsed != null && parsed >= 1 && parsed <= 4094) return parsed;
+      }
+    }
+    return rawIndex;
+  }
+
   @override
   Future<DiscoveredSwitchCandidate?> probeHost({
     required String ipAddress,
@@ -237,6 +283,7 @@ class SnmpPollerService implements SnmpPoller {
 
     // IGMP
     bool igmpSnoopingEnabled = false;
+    var igmpQuerierRowsSeen = 0;
     final igmpVlans = <IgmpVlanInfo>[];
 
     // ENTITY-SENSOR-MIB & Vendor Temperature / SFP Optical DOM
@@ -248,13 +295,25 @@ class SnmpPollerService implements SnmpPoller {
     double? vendorChassisTempC;
 
     try {
-      // 1. SNMPv2-MIB system identity & uptime
-      var responded = false;
+      // 1. SNMPv2-MIB liveness probe (sysUpTime first) — bail immediately on
+      //    first timeout so one unreachable switch never stalls the poll loop.
+      final uptimeMsg = await _safeGet(session, AppConstants.oidSysUpTime);
+      if (uptimeMsg == null) {
+        throw TimeoutException(
+          'Switch ${target.ipAddress}:${target.snmpPort} did not respond to SNMPv2c',
+          timeout,
+        );
+      }
+      if (uptimeMsg.pdu.varbinds.isNotEmpty &&
+          _isReadableVarbind(uptimeMsg.pdu.varbinds.first)) {
+        uptimeTicks =
+            SnmpParsers.parseNonNegativeInt(uptimeMsg.pdu.varbinds.first.value);
+      }
+
       final sysNameMsg = await _safeGet(session, AppConstants.oidSysName);
       if (sysNameMsg != null &&
           sysNameMsg.pdu.varbinds.isNotEmpty &&
           _isReadableVarbind(sysNameMsg.pdu.varbinds.first)) {
-        responded = true;
         final val = sysNameMsg.pdu.varbinds.first.value?.toString().trim() ?? '';
         if (val.isNotEmpty) sysName = val;
       }
@@ -263,114 +322,41 @@ class SnmpPollerService implements SnmpPoller {
       if (sysDescrMsg != null &&
           sysDescrMsg.pdu.varbinds.isNotEmpty &&
           _isReadableVarbind(sysDescrMsg.pdu.varbinds.first)) {
-        responded = true;
         final val = sysDescrMsg.pdu.varbinds.first.value?.toString().trim() ?? '';
         if (val.isNotEmpty) sysDescr = val;
       }
 
-      final uptimeMsg = await _safeGet(session, AppConstants.oidSysUpTime);
-      if (uptimeMsg != null &&
-          uptimeMsg.pdu.varbinds.isNotEmpty &&
-          _isReadableVarbind(uptimeMsg.pdu.varbinds.first)) {
-        responded = true;
-        uptimeTicks =
-            SnmpParsers.parseNonNegativeInt(uptimeMsg.pdu.varbinds.first.value);
-      }
-
-      if (!responded) {
-        throw TimeoutException(
-          'Switch ${target.ipAddress}:${target.snmpPort} did not respond to SNMPv2c',
-          timeout,
-        );
-      }
-
       // 2. BRIDGE-MIB port -> ifIndex mapping
-      await _safeWalk(session, AppConstants.oidDot1dBasePortIfIndex, (oidStr, vb) {
-        final bPort = int.tryParse(oidStr.split('.').last);
-        final ifIdx = SnmpParsers.parseNonNegativeInt(vb.value);
-        if (bPort != null && ifIdx != null) {
-          bridgePortToIfIndex[bPort] = ifIdx;
-          ifIndexToBridgePort[ifIdx] = bPort;
-        }
-      });
+      final bridgeMap = await _walkIntMap(session, AppConstants.oidDot1dBasePortIfIndex);
+      for (final entry in bridgeMap.entries) {
+        bridgePortToIfIndex[entry.key] = entry.value;
+        ifIndexToBridgePort[entry.value] = entry.key;
+      }
 
       // 3. IF-MIB names, aliases, admin/oper status, speed, 64-bit counters, errors
-      await _safeWalk(session, AppConstants.oidIfName, (oidStr, vb) {
-        final ifIdx = int.tryParse(oidStr.split('.').last);
-        final name = vb.value?.toString().trim() ?? '';
-        if (ifIdx != null && name.isNotEmpty) ifIndexToName[ifIdx] = name;
-      });
+      ifIndexToName.addAll(await _walkStringMap(session, AppConstants.oidIfName));
+      ifIndexToAlias.addAll(await _walkStringMap(session, AppConstants.oidIfAlias));
 
-      await _safeWalk(session, AppConstants.oidIfAlias, (oidStr, vb) {
-        final ifIdx = int.tryParse(oidStr.split('.').last);
-        final alias = vb.value?.toString().trim() ?? '';
-        if (ifIdx != null && alias.isNotEmpty) ifIndexToAlias[ifIdx] = alias;
-      });
-
-      await _safeWalk(session, AppConstants.oidIfAdminStatus, (oidStr, vb) {
-        final ifIdx = int.tryParse(oidStr.split('.').last);
-        final code = SnmpParsers.parseNonNegativeInt(vb.value);
-        if (ifIdx != null && code != null) ifAdminUp[ifIdx] = code == 1;
-      });
-
-      await _safeWalk(session, AppConstants.oidIfOperStatus, (oidStr, vb) {
-        final ifIdx = int.tryParse(oidStr.split('.').last);
-        final code = SnmpParsers.parseNonNegativeInt(vb.value);
-        if (ifIdx != null && code != null) ifOperUp[ifIdx] = code == 1;
-      });
-
-      await _safeWalk(session, AppConstants.oidIfHighSpeed, (oidStr, vb) {
-        final ifIdx = int.tryParse(oidStr.split('.').last);
-        final speed = SnmpParsers.parseNonNegativeInt(vb.value);
-        if (ifIdx != null && speed != null) ifHighSpeed[ifIdx] = speed;
-      });
-
-      await _safeWalk(session, AppConstants.oidIfHCInOctets, (oidStr, vb) {
-        final ifIdx = int.tryParse(oidStr.split('.').last);
-        final val = SnmpParsers.parseNonNegativeInt(vb.value);
-        if (ifIdx != null && val != null) ifInOctets[ifIdx] = val;
-      });
-
-      await _safeWalk(session, AppConstants.oidIfHCOutOctets, (oidStr, vb) {
-        final ifIdx = int.tryParse(oidStr.split('.').last);
-        final val = SnmpParsers.parseNonNegativeInt(vb.value);
-        if (ifIdx != null && val != null) ifOutOctets[ifIdx] = val;
-      });
-
-      await _safeWalk(session, AppConstants.oidIfInErrors, (oidStr, vb) {
-        final ifIdx = int.tryParse(oidStr.split('.').last);
-        final val = SnmpParsers.parseNonNegativeInt(vb.value);
-        if (ifIdx != null && val != null) ifInErrors[ifIdx] = val;
-      });
-
-      await _safeWalk(session, AppConstants.oidIfOutErrors, (oidStr, vb) {
-        final ifIdx = int.tryParse(oidStr.split('.').last);
-        final val = SnmpParsers.parseNonNegativeInt(vb.value);
-        if (ifIdx != null && val != null) ifOutErrors[ifIdx] = val;
-      });
-
-      await _safeWalk(session, AppConstants.oidIfInDiscards, (oidStr, vb) {
-        final ifIdx = int.tryParse(oidStr.split('.').last);
-        final val = SnmpParsers.parseNonNegativeInt(vb.value);
-        if (ifIdx != null && val != null) ifInDiscards[ifIdx] = val;
-      });
-
-      await _safeWalk(session, AppConstants.oidIfOutDiscards, (oidStr, vb) {
-        final ifIdx = int.tryParse(oidStr.split('.').last);
-        final val = SnmpParsers.parseNonNegativeInt(vb.value);
-        if (ifIdx != null && val != null) ifOutDiscards[ifIdx] = val;
-      });
+      for (final e in (await _walkIntMap(session, AppConstants.oidIfAdminStatus)).entries) {
+        ifAdminUp[e.key] = e.value == 1;
+      }
+      for (final e in (await _walkIntMap(session, AppConstants.oidIfOperStatus)).entries) {
+        ifOperUp[e.key] = e.value == 1;
+      }
+      ifHighSpeed.addAll(await _walkIntMap(session, AppConstants.oidIfHighSpeed));
+      ifInOctets.addAll(await _walkIntMap(session, AppConstants.oidIfHCInOctets));
+      ifOutOctets.addAll(await _walkIntMap(session, AppConstants.oidIfHCOutOctets));
+      ifInErrors.addAll(await _walkIntMap(session, AppConstants.oidIfInErrors));
+      ifOutErrors.addAll(await _walkIntMap(session, AppConstants.oidIfOutErrors));
+      ifInDiscards.addAll(await _walkIntMap(session, AppConstants.oidIfInDiscards));
+      ifOutDiscards.addAll(await _walkIntMap(session, AppConstants.oidIfOutDiscards));
 
       // 4. EtherLike-MIB duplex
-      await _safeWalk(session, AppConstants.oidDot3StatsDuplexStatus, (oidStr, vb) {
-        final ifIdx = int.tryParse(oidStr.split('.').last);
-        final code = SnmpParsers.parseNonNegativeInt(vb.value);
-        if (ifIdx != null && code != null) {
-          ifDuplex[ifIdx] = DuplexMode.fromSnmpCode(code);
-        }
-      });
+      for (final e in (await _walkIntMap(session, AppConstants.oidDot3StatsDuplexStatus)).entries) {
+        ifDuplex[e.key] = DuplexMode.fromSnmpCode(e.value);
+      }
 
-      // 5. POWER-ETHERNET-MIB + Cisco PoE
+      // 5. POWER-ETHERNET-MIB + Cisco PoE (disambiguate (group, port) on stacks)
       await _safeWalk(session, AppConstants.oidPethMainPsePower, (_, vb) {
         final w = SnmpParsers.parseNonNegativeInt(vb.value);
         if (w != null && w > 0) poeBudgetWatts += w;
@@ -381,25 +367,31 @@ class SnmpPollerService implements SnmpPoller {
       });
       await _safeWalk(session, AppConstants.oidPethPsePortDetectionStatus,
           (oidStr, vb) {
-        final pNum = int.tryParse(oidStr.split('.').last);
+        final gp = _parsePoeGroupPort(oidStr);
         final code = SnmpParsers.parseNonNegativeInt(vb.value);
-        if (pNum != null && code != null) {
-          poePortStates[pNum] = PoePortState.fromSnmpCode(code);
+        if (gp != null && code != null) {
+          if (gp.group == 1 || !poePortStates.containsKey(gp.port)) {
+            poePortStates[gp.port] = PoePortState.fromSnmpCode(code);
+          }
         }
       });
       await _safeWalk(session, AppConstants.oidPethPsePortPowerClass,
           (oidStr, vb) {
-        final pNum = int.tryParse(oidStr.split('.').last);
+        final gp = _parsePoeGroupPort(oidStr);
         final classCode = SnmpParsers.parseNonNegativeInt(vb.value);
-        if (pNum != null && classCode != null && classCode > 0) {
-          poePortClasses[pNum] = 'Class ${classCode - 1}';
+        if (gp != null && classCode != null && classCode > 0) {
+          if (gp.group == 1 || !poePortClasses.containsKey(gp.port)) {
+            poePortClasses[gp.port] = 'Class ${classCode - 1}';
+          }
         }
       });
       await _safeWalk(session, AppConstants.oidCiscoPoePortWattsMw, (oidStr, vb) {
-        final pNum = int.tryParse(oidStr.split('.').last);
+        final gp = _parsePoeGroupPort(oidStr);
         final mw = SnmpParsers.parseNonNegativeInt(vb.value);
-        if (pNum != null && mw != null) {
-          poePortWatts[pNum] = mw / 1000.0;
+        if (gp != null && mw != null) {
+          if (gp.group == 1 || !poePortWatts.containsKey(gp.port)) {
+            poePortWatts[gp.port] = mw / 1000.0;
+          }
         }
       });
 
@@ -556,7 +548,9 @@ class SnmpPollerService implements SnmpPoller {
       }
 
       await _safeWalk(session, AppConstants.oidIgmpInterfaceQuerier, (oidStr, vb) {
-        final vlanId = int.tryParse(oidStr.split('.').last) ?? 1;
+        igmpQuerierRowsSeen++;
+        final rawIdx = int.tryParse(oidStr.split('.').last) ?? 1;
+        final vlanId = _resolveIgmpVlanId(rawIdx, ifIndexToName);
         final querierIp = vb.value?.toString().trim() ?? '';
         if (querierIp.isNotEmpty && querierIp != '0.0.0.0') {
           igmpVlans.add(
@@ -572,6 +566,7 @@ class SnmpPollerService implements SnmpPoller {
 
       if (igmpVlans.isEmpty) {
         await _safeWalk(session, AppConstants.oidCiscoIgmpQuerier, (oidStr, vb) {
+          igmpQuerierRowsSeen++;
           final vlanId = int.tryParse(oidStr.split('.').last) ?? 1;
           final querierIp = vb.value?.toString().trim() ?? '';
           if (querierIp.isNotEmpty && querierIp != '0.0.0.0') {
@@ -821,6 +816,7 @@ class SnmpPollerService implements SnmpPoller {
       stpTopologyChanges: stpTopChanges,
       stpTopologyChangesDelta: stpTopDelta,
       igmpSnoopingEnabled: igmpSnoopingEnabled,
+      igmpQuerierMibSupported: igmpQuerierRowsSeen > 0,
       igmpVlans: igmpVlans,
       vlanNames: vlanNames,
       ports: ports,

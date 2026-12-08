@@ -51,6 +51,120 @@ class SyslogPortCorrelator {
     caseSensitive: false,
   );
 
+  static final RegExp _linkDownWord = RegExp(r'\bdown\b', caseSensitive: false);
+  static final RegExp _linkUpWord = RegExp(r'\bup\b', caseSensitive: false);
+
+  /// Normalizes a vendor interface name (e.g. `GigabitEthernet1/0/5` -> `gi1/0/5`,
+  /// `TenGigabitEthernet 1/1/1` -> `te1/1/1`, `SFP+ 16` -> `sfp16`) so Syslog
+  /// interface tokens match SNMP `ifName` values accurately across stacks/slots.
+  static String normalizeInterfaceName(String raw) {
+    var s = raw.trim().toLowerCase();
+    s = s.replaceFirst(RegExp(r'^(?:interface|port|unit)\s+'), '');
+    s = s.replaceAll(RegExp(r'\s+'), '');
+    s = s.replaceAll('#', '');
+    if (s.startsWith('tengigabitethernet')) {
+      s = 'te${s.substring('tengigabitethernet'.length)}';
+    } else if (s.startsWith('tengig')) {
+      s = 'te${s.substring('tengig'.length)}';
+    } else if (s.startsWith('gigabitethernet')) {
+      s = 'gi${s.substring('gigabitethernet'.length)}';
+    } else if (s.startsWith('fastethernet')) {
+      s = 'fa${s.substring('fastethernet'.length)}';
+    } else if (s.startsWith('ethernet')) {
+      s = 'eth${s.substring('ethernet'.length)}';
+    } else if (s.startsWith('sfp+')) {
+      s = 'sfp${s.substring('sfp+'.length)}';
+    }
+    return s;
+  }
+
+  /// Extracts a leading unit/slot prefix from a normalized interface name
+  /// (e.g. `gi2/0/5` -> `gi2/0/`, `te1/1/1` -> `te1/1/`), or `null` if simple.
+  static String? _interfaceSlotPrefix(String normalized) {
+    final slashIdx = normalized.lastIndexOf('/');
+    if (slashIdx <= 0) return null;
+    return normalized.substring(0, slashIdx + 1);
+  }
+
+  static bool _isSfpPrefix(String normalized) {
+    return normalized.startsWith('te') ||
+        normalized.startsWith('xg') ||
+        normalized.startsWith('sfp');
+  }
+
+  /// Matches a parsed Syslog port token against [ports], preferring exact
+  /// normalized interface name equality (preserving stack/slot/speed prefixes)
+  /// before falling back to bare port number only when unambiguous.
+  static SwitchPortTelemetry? _matchSwitchPort(
+    ({int portNumber, String rawToken}) portMatch,
+    List<SwitchPortTelemetry> ports,
+  ) {
+    final normToken = normalizeInterfaceName(portMatch.rawToken);
+
+    // Pass 1: Exact normalized interface name match (e.g. GigabitEthernet1/0/5 == Gi1/0/5)
+    for (final p in ports) {
+      if (normalizeInterfaceName(p.portName) == normToken) {
+        return p;
+      }
+    }
+
+    // Pass 2: If token has an explicit multi-part slot/unit (e.g. gi2/0/5 or te1/1/1)
+    // and the switch's ports also use slash-based names with a *different* slot
+    // or prefix kind (e.g. Gi1/0/x), do NOT misattribute to unit 1 / copper port.
+    final tokenPrefix = _interfaceSlotPrefix(normToken);
+    final tokenIsSfp = _isSfpPrefix(normToken);
+    if (tokenPrefix != null) {
+      final switchHasSlashNames =
+          ports.any((p) => _interfaceSlotPrefix(normalizeInterfaceName(p.portName)) != null);
+      if (switchHasSlashNames) {
+        // Check if any port matches the exact slot prefix + port number
+        for (final p in ports) {
+          final pNorm = normalizeInterfaceName(p.portName);
+          if (_interfaceSlotPrefix(pNorm) == tokenPrefix &&
+              p.portNumber == portMatch.portNumber) {
+            return p;
+          }
+        }
+        // If token specifies a different unit/slot (e.g. unit 2 on a 1-unit
+        // switch, or Te1/1/1 vs Gi1/0/1), check whether it's an unambiguous
+        // Netgear-style `0/6` matching `0/6` (already handled in Pass 1) or
+        // single-slot generic `0/6` matching `Port 6` (switchHasSlashNames is false).
+        // Otherwise refuse to blame the wrong port!
+        final unitMatch = RegExp(r'(\d+)/').firstMatch(tokenPrefix);
+        final tokenUnit = unitMatch != null ? int.tryParse(unitMatch.group(1)!) : null;
+        final switchUnits = ports
+            .map((p) => RegExp(r'(\d+)/').firstMatch(normalizeInterfaceName(p.portName))?.group(1))
+            .whereType<String>()
+            .map(int.tryParse)
+            .whereType<int>()
+            .toSet();
+        if (tokenUnit != null &&
+            switchUnits.isNotEmpty &&
+            !switchUnits.contains(tokenUnit)) {
+          return null;
+        }
+        if (tokenIsSfp) {
+          // Don't map Te1/1/1 to copper port 1 when no Te1/1/1 port exists
+          for (final p in ports) {
+            if (p.isSfp && p.portNumber == portMatch.portNumber) return p;
+          }
+          return null;
+        }
+      }
+    }
+
+    // Pass 3: Bare port number fallback for single-unit / generic port names
+    for (final p in ports) {
+      if (p.portNumber == portMatch.portNumber) {
+        if (tokenIsSfp && !p.isSfp && ports.any((other) => other.isSfp)) {
+          continue;
+        }
+        return p;
+      }
+    }
+    return null;
+  }
+
   /// Normalizes a vendor-specific interface token from [message] into a
   /// physical port number and raw matched token, or `null` if none found.
   static ({int portNumber, String rawToken})? extractPort(String message) {
@@ -87,7 +201,16 @@ class SyslogPortCorrelator {
     final ingestedLower = (rawEvent.ingestedBy ?? '').toLowerCase();
 
     // 1. Companion Suite Alerts (ARP-Scout / IGMP-Tester / Multicast-Scout)
-    final companionTag = _detectCompanionTool(appLower, ingestedLower);
+    //    Only trust companion alerts ingested via the local shared_logs.db
+    //    (`ingestedBy`) or loopback (`127.0.0.1`/`::1`) so unauthenticated
+    //    devices on the show VLAN cannot spoof critical suite alerts over UDP.
+    final isTrustedLocalSource =
+        ingestedLower.isNotEmpty ||
+        rawEvent.sourceIp == '127.0.0.1' ||
+        rawEvent.sourceIp == '::1';
+    final companionTag = isTrustedLocalSource
+        ? _detectCompanionTool(appLower, ingestedLower)
+        : null;
     if (companionTag != null) {
       final isCritical = rawEvent.severity.code <= SyslogSeverity.error.code ||
           lower.contains('conflict') ||
@@ -165,22 +288,30 @@ class SyslogPortCorrelator {
         matchedSwitch?.friendlyName ?? rawEvent.hostname ?? rawEvent.sourceIp;
     final switchIp = matchedSwitch?.ipAddress ?? rawEvent.sourceIp;
 
-    // 4. Extract & normalize port number (preferring parsedPortHint if numeric)
+    // 4. Extract & normalize port number (preferring exact normalized ifName match)
     final portMatch = _resolvePortFromEvent(rawEvent);
     SwitchPortTelemetry? matchedPort;
     if (matchedSwitch != null && portMatch != null) {
-      for (final p in matchedSwitch.ports) {
-        if (p.portName.toLowerCase() == portMatch.rawToken.toLowerCase() ||
-            p.portNumber == portMatch.portNumber) {
-          matchedPort = p;
-          break;
-        }
-      }
+      matchedPort = _matchSwitchPort(portMatch, matchedSwitch.ports);
     }
 
-    final portNum = matchedPort?.portNumber ?? portMatch?.portNumber;
+    // If the switch is known and the token explicitly named a stack/slot/SFP
+    // interface that didn't match any port on this switch, keep rawToken without
+    // falsely attributing to bare portNumber (e.g. Gi2/0/5 != Port 5 on Unit 1).
+    final suppressFallbackPortNum = matchedSwitch != null &&
+        matchedPort == null &&
+        portMatch != null &&
+        _interfaceSlotPrefix(normalizeInterfaceName(portMatch.rawToken)) != null &&
+        matchedSwitch.ports.any(
+          (p) => _interfaceSlotPrefix(normalizeInterfaceName(p.portName)) != null,
+        );
+
+    final portNum = matchedPort?.portNumber ??
+        (suppressFallbackPortNum ? null : portMatch?.portNumber);
     final portName = matchedPort?.portName ??
-        (portNum != null ? 'Port $portNum' : portMatch?.rawToken);
+        (suppressFallbackPortNum
+            ? portMatch.rawToken
+            : (portNum != null ? 'Port $portNum' : portMatch?.rawToken));
     final deviceName = matchedPort?.primaryDeviceLabel;
     final devSuffix =
         deviceName != null && deviceName != 'Unused' ? ' ($deviceName)' : '';
@@ -359,21 +490,12 @@ class SyslogPortCorrelator {
       );
     }
 
-    final isLinkDown = (lower.contains('link') ||
-            lower.contains('updown') ||
-            lower.contains('lineproto') ||
-            lower.contains('state')) &&
-        (lower.contains(' down') ||
-            lower.contains('to down') ||
-            lower.endsWith('down'));
-    final isLinkUp = (lower.contains('link') ||
-            lower.contains('updown') ||
-            lower.contains('lineproto') ||
-            lower.contains('state')) &&
-        (lower.contains(' up') ||
-            lower.contains('to up') ||
-            lower.endsWith('up')) &&
-        !isLinkDown;
+    final hasLinkContext = lower.contains('link') ||
+        lower.contains('updown') ||
+        lower.contains('lineproto') ||
+        lower.contains('state');
+    final isLinkDown = hasLinkContext && _linkDownWord.hasMatch(msg);
+    final isLinkUp = hasLinkContext && _linkUpWord.hasMatch(msg) && !isLinkDown;
 
     if (isLinkDown || isLinkUp) {
       final flapKey = '$switchIp:${portNum ?? portName ?? 'unknown'}';
@@ -515,36 +637,48 @@ class SyslogPortCorrelator {
     final srcMac = rawEvent.sourceMac?.trim().toUpperCase();
     final hostLower = rawEvent.hostname?.trim().toLowerCase();
 
-    // Priority 1: Exact IP or MAC match
+    final candidates = <({
+      MonitoredSwitch sw,
+      SwitchPortTelemetry port,
+      ConnectedPortDevice device,
+      int matchPriority,
+    })>[];
+
     for (final sw in switches) {
       for (final p in sw.ports) {
         for (final d in p.connectedDevices) {
-          if (srcIp.isNotEmpty && d.ipAddress == srcIp) {
-            return (sw: sw, port: p, device: d);
-          }
-          if (srcMac != null &&
-              srcMac.isNotEmpty &&
-              d.macAddress.toUpperCase() == srcMac) {
-            return (sw: sw, port: p, device: d);
-          }
-        }
-      }
-    }
-
-    // Priority 2: Hostname match against LLDP sysName or friendly displayName
-    if (hostLower != null && hostLower.isNotEmpty) {
-      for (final sw in switches) {
-        for (final p in sw.ports) {
-          for (final d in p.connectedDevices) {
-            if ((d.lldpSysName?.toLowerCase() == hostLower) ||
-                d.displayName.toLowerCase() == hostLower) {
-              return (sw: sw, port: p, device: d);
-            }
+          if ((srcIp.isNotEmpty && d.ipAddress == srcIp) ||
+              (srcMac != null &&
+                  srcMac.isNotEmpty &&
+                  d.macAddress.toUpperCase() == srcMac)) {
+            candidates.add((sw: sw, port: p, device: d, matchPriority: 1));
+          } else if (hostLower != null &&
+              hostLower.isNotEmpty &&
+              ((d.lldpSysName?.toLowerCase() == hostLower) ||
+                  d.displayName.toLowerCase() == hostLower)) {
+            candidates.add((sw: sw, port: p, device: d, matchPriority: 2));
           }
         }
       }
     }
 
-    return null;
+    if (candidates.isEmpty) return null;
+
+    // Prefer: (1) exact IP/MAC over hostname, (2) non-trunk access ports without
+    // LLDP switch neighbors over upstream trunks, (3) fewest learned MACs.
+    candidates.sort((a, b) {
+      final prioCmp = a.matchPriority.compareTo(b.matchPriority);
+      if (prioCmp != 0) return prioCmp;
+
+      final aIsUplink = a.port.isTrunk || a.port.lldpNeighborName != null;
+      final bIsUplink = b.port.isTrunk || b.port.lldpNeighborName != null;
+      if (aIsUplink != bIsUplink) return aIsUplink ? 1 : -1;
+
+      return a.port.connectedDevices.length
+          .compareTo(b.port.connectedDevices.length);
+    });
+
+    final best = candidates.first;
+    return (sw: best.sw, port: best.port, device: best.device);
   }
 }

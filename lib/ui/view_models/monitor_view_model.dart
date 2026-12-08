@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../core/constants.dart';
 import '../../data/repositories/monitor_repository.dart';
+import '../../data/services/alert_lifecycle_manager.dart';
 import '../../data/services/baseline_service.dart';
 import '../../data/services/demo_rig_generator.dart';
 import '../../data/services/net_design_bridge_service.dart';
@@ -57,6 +58,8 @@ class MonitorViewModel extends ChangeNotifier {
     BaselineService? baselineService,
     NetDesignBridgeService? netDesignBridge,
     RigPersistenceService? rigPersistence,
+    AlertLifecycleManager? alertLifecycle,
+    this.syslogNotifyBatchWindow = const Duration(milliseconds: 150),
     this.initialAdapterConfig,
     bool autoLoadAdapters = true,
     bool autoLoadSavedRig = false,
@@ -67,7 +70,8 @@ class MonitorViewModel extends ChangeNotifier {
        _syslogCorrelator = syslogCorrelator ?? SyslogPortCorrelator(),
        _baselineService = baselineService ?? const BaselineService(),
        _netDesignBridge = netDesignBridge ?? const NetDesignBridgeService(),
-       _rigPersistence = rigPersistence ?? RigPersistenceService() {
+       _rigPersistence = rigPersistence ?? RigPersistenceService(),
+       _alertManager = alertLifecycle ?? AlertLifecycleManager() {
     _dbSub = _repository.database.onDatabaseChanged.listen((_) {
       _refreshDeviceNamesFromDb();
     });
@@ -89,13 +93,21 @@ class MonitorViewModel extends ChangeNotifier {
   final BaselineService _baselineService;
   final NetDesignBridgeService _netDesignBridge;
   final RigPersistenceService _rigPersistence;
+  final AlertLifecycleManager _alertManager;
+  final Duration syslogNotifyBatchWindow;
   final LaunchAdapterConfig? initialAdapterConfig;
 
   StreamSubscription<void>? _dbSub;
   StreamSubscription<SyslogEvent>? _syslogSub;
   StreamSubscription<SyslogEvent>? _sharedLogSub;
   Timer? _pollTimer;
+  Timer? _syslogNotifyTimer;
   bool _disposed = false;
+
+  // --- Polling Concurrency & Stale-Generation Guards ---
+  int _pollGeneration = 0;
+  final Set<String> _inFlightSwitchIps = {};
+  final Map<String, DateTime> _recentSyslogFingerprints = {};
 
   // --- Adapter & Polling Controls ---
   List<NetworkAdapterInfo> _adapters = const [NetworkAdapterInfo.all];
@@ -103,7 +115,6 @@ class MonitorViewModel extends ChangeNotifier {
   int _pollIntervalSeconds = AppConstants.defaultPollIntervalSeconds;
   int _syslogPort = AppConstants.unprivilegedSyslogPort;
   bool _isMonitoring = false;
-  bool _isPollingNow = false;
   bool _isDemoMode = false;
   bool _isDiscovering = false;
   String? _lastError;
@@ -112,8 +123,6 @@ class MonitorViewModel extends ChangeNotifier {
   // --- Core Telemetry State ---
   final List<SwitchTargetConfig> _targets = [];
   List<MonitoredSwitch> _switches = [];
-  List<TriageAlert> _alerts = [];
-  final Map<String, TriageAlert> _syslogAlertsByKey = {};
   final List<SyslogEvent> _syslogEvents = [];
   ShowBaseline? _baseline;
   List<BaselineDriftItem> _baselineDrifts = [];
@@ -140,14 +149,16 @@ class MonitorViewModel extends ChangeNotifier {
   bool get isSharedLogDbTailing => _sharedLogTail.isTailing;
   bool get isSharedLogDbReady => _sharedLogTail.isDatabaseReady;
   bool get isMonitoring => _isMonitoring;
-  bool get isPollingNow => _isPollingNow;
+  bool get isPollingNow => _inFlightSwitchIps.isNotEmpty;
   bool get isDemoMode => _isDemoMode;
   bool get isDiscovering => _isDiscovering;
   String? get lastError => _lastError;
   String? get fixCommand => _fixCommand;
 
+  List<SwitchTargetConfig> get targets => List.unmodifiable(_targets);
   List<MonitoredSwitch> get switches => List.unmodifiable(_switches);
-  List<TriageAlert> get alerts => List.unmodifiable(_alerts);
+  List<TriageAlert> get alerts => _alertManager.activeAlerts;
+  List<TriageAlert> get resolvedAlerts => _alertManager.resolvedAlerts;
   List<SyslogEvent> get syslogEvents => List.unmodifiable(_syslogEvents);
   ShowBaseline? get baseline => _baseline;
   bool get isBaselineLocked => _baseline != null;
@@ -166,9 +177,9 @@ class MonitorViewModel extends ChangeNotifier {
 
   int get onlineSwitchCount => _switches.where((s) => s.isOnline).length;
   int get criticalAlertCount =>
-      _alerts.where((a) => a.severity == AlertSeverity.critical).length;
+      alerts.where((a) => a.severity == AlertSeverity.critical).length;
   int get warningAlertCount =>
-      _alerts.where((a) => a.severity == AlertSeverity.warning).length;
+      alerts.where((a) => a.severity == AlertSeverity.warning).length;
 
   MonitoredSwitch? get selectedSwitch {
     if (_selectedSwitchIp == null) return null;
@@ -222,11 +233,17 @@ class MonitorViewModel extends ChangeNotifier {
     }).toList();
   }
 
-  /// Alerts filtered by search query.
-  List<TriageAlert> get filteredAlerts {
+  /// Active alerts filtered by search query.
+  List<TriageAlert> get filteredAlerts => _filterAlertList(alerts);
+
+  /// Resolved alert history filtered by search query.
+  List<TriageAlert> get filteredResolvedAlerts =>
+      _filterAlertList(resolvedAlerts);
+
+  List<TriageAlert> _filterAlertList(List<TriageAlert> source) {
     final q = _searchQuery.trim().toLowerCase();
-    if (q.isEmpty) return List.unmodifiable(_alerts);
-    return _alerts.where((a) {
+    if (q.isEmpty) return List.unmodifiable(source);
+    return source.where((a) {
       return a.headline.toLowerCase().contains(q) ||
           a.switchName.toLowerCase().contains(q) ||
           a.switchIp.toLowerCase().contains(q) ||
@@ -297,6 +314,9 @@ class MonitorViewModel extends ChangeNotifier {
     if (_selectedAdapter == adapter) return;
     _selectedAdapter = adapter;
     _safeNotify();
+    if (_syslogListener.isListening) {
+      unawaited(startSyslogListener());
+    }
   }
 
   void setPollInterval(int seconds) {
@@ -347,8 +367,7 @@ class MonitorViewModel extends ChangeNotifier {
   }
 
   void clearAlerts() {
-    _alerts = [];
-    _syslogAlertsByKey.clear();
+    _alertManager.clearAll();
     _syslogCorrelator.resetFlapHistory();
     _safeNotify();
   }
@@ -390,9 +409,27 @@ class MonitorViewModel extends ChangeNotifier {
   }
 
   /// Correlates an incoming [SyslogEvent] against the monitored switches,
-  /// appends it to the live Syslog buffer, and merges any triage alert.
+  /// deduplicates dual UDP/`shared_logs.db` deliveries within ±1 s, appends it
+  /// to the live Syslog buffer, updates Syslog alert lifecycle (including
+  /// clearing `linkDown` on matching `linkUp`), and batches UI notifications.
   void ingestSyslogEvent(SyslogEvent rawEvent) {
     if (_disposed) return;
+
+    // Deduplicate identical messages from the same source within ±1 second
+    // (guards against double-counting if both UDP and shared_logs.db are active).
+    final fpKey = '${rawEvent.sourceIp}|${rawEvent.message.hashCode}';
+    final prevTs = _recentSyslogFingerprints[fpKey];
+    if (prevTs != null &&
+        rawEvent.receivedAt.difference(prevTs).abs() <=
+            const Duration(seconds: 1)) {
+      return;
+    }
+    _recentSyslogFingerprints[fpKey] = rawEvent.receivedAt;
+    if (_recentSyslogFingerprints.length > 256) {
+      final cutoff = rawEvent.receivedAt.subtract(const Duration(seconds: 5));
+      _recentSyslogFingerprints.removeWhere((_, ts) => ts.isBefore(cutoff));
+    }
+
     final result = _syslogCorrelator.correlate(rawEvent, _switches);
     _syslogEvents.insert(0, result.event);
     if (_syslogEvents.length > AppConstants.maxSyslogEventsRetained) {
@@ -401,11 +438,36 @@ class MonitorViewModel extends ChangeNotifier {
         _syslogEvents.length,
       );
     }
-    if (result.alert != null) {
-      _syslogAlertsByKey[result.alert!.dedupeKey] = result.alert!;
-      _rebuildAlerts();
+
+    if (result.event.category == SyslogEventCategory.linkUp) {
+      final swIp = result.event.matchedSwitchIp ?? result.event.sourceIp;
+      _alertManager.clearLinkDownForPort(
+        switchIp: swIp,
+        portNumber: result.event.normalizedPortNumber,
+        now: result.event.receivedAt,
+      );
     }
-    _safeNotify();
+
+    if (result.alert != null) {
+      _alertManager.upsertSyslogAlert(
+        result.alert!,
+        now: result.event.receivedAt,
+      );
+    }
+
+    _scheduleSyslogNotify();
+  }
+
+  void _scheduleSyslogNotify() {
+    if (syslogNotifyBatchWindow <= Duration.zero) {
+      _safeNotify();
+      return;
+    }
+    if (_syslogNotifyTimer?.isActive ?? false) return;
+    _syslogNotifyTimer = Timer(syslogNotifyBatchWindow, () {
+      _syslogNotifyTimer = null;
+      _safeNotify();
+    });
   }
 
   /// Returns switch infrastructure Syslog events (excluding endpoint device logs)
@@ -446,7 +508,7 @@ class MonitorViewModel extends ChangeNotifier {
   /// [switchIp], used to highlight affected ports on `SwitchFaceplateCard`.
   Map<int, TriageAlert> portSyslogAlertsForSwitch(String switchIp) {
     final map = <int, TriageAlert>{};
-    for (final alert in _syslogAlertsByKey.values) {
+    for (final alert in _alertManager.activeSyslogAlertsByKey.values) {
       if (alert.switchIp != switchIp || alert.portNumber == null) continue;
       final existing = map[alert.portNumber!];
       if (existing == null ||
@@ -493,6 +555,7 @@ class MonitorViewModel extends ChangeNotifier {
     if (parsed == null) return false;
     _baseline = parsed;
     _rebuildAlerts();
+    _persistRigIfLive();
     _safeNotify();
     return true;
   }
@@ -559,9 +622,11 @@ class MonitorViewModel extends ChangeNotifier {
   }
 
   void removeSwitch(String ipAddress) {
+    _pollGeneration++;
+    _inFlightSwitchIps.remove(ipAddress);
     _targets.removeWhere((t) => t.ipAddress == ipAddress);
     _switches = _switches.where((s) => s.ipAddress != ipAddress).toList();
-    _alerts = _alerts.where((a) => a.switchIp != ipAddress).toList();
+    _alertManager.removeForSwitch(ipAddress);
     if (_selectedSwitchIp == ipAddress) {
       _selectedSwitchIp = null;
       _selectedPortNumber = null;
@@ -578,6 +643,8 @@ class MonitorViewModel extends ChangeNotifier {
   Future<bool> loadSavedRig() async {
     final saved = await _rigPersistence.loadRig();
     if (_disposed || saved == null) return false;
+    _pollGeneration++;
+    _inFlightSwitchIps.clear();
     _targets
       ..clear()
       ..addAll(saved.targets);
@@ -592,6 +659,8 @@ class MonitorViewModel extends ChangeNotifier {
             community: t.community,
             snmpPort: t.snmpPort,
             isOnline: true,
+            isPending: true,
+            lastPolledAt: null, // Pending until first SNMP poll finishes
           ),
         )
         .toList();
@@ -602,13 +671,15 @@ class MonitorViewModel extends ChangeNotifier {
   /// Clears all saved switches, baseline, and OS-keychain secrets for a new venue.
   Future<void> forgetSavedRig() async {
     stopMonitoring();
+    _pollGeneration++;
+    _inFlightSwitchIps.clear();
     final ips = _targets.map((t) => t.ipAddress).toList();
     await _rigPersistence.clearSavedRig(ips);
     _targets.clear();
     _switches = [];
-    _alerts = [];
+    _alertManager.clearAll();
     _syslogEvents.clear();
-    _syslogAlertsByKey.clear();
+    _recentSyslogFingerprints.clear();
     _syslogCorrelator.resetFlapHistory();
     _baseline = null;
     _baselineDrifts = [];
@@ -671,7 +742,11 @@ class MonitorViewModel extends ChangeNotifier {
       if (_sharedLogTail.isDatabaseReady) {
         await _sharedLogTail.start();
       }
-      await startSyslogListener();
+      // When shared_logs.db is actively tailing Syslog-Server, skip binding
+      // the embedded UDP socket to avoid stealing unicast UDP 514/5140 packets.
+      if (!_sharedLogTail.isTailing) {
+        await startSyslogListener();
+      }
     }
     await pollAllSwitches();
     _restartPollTimer();
@@ -696,43 +771,80 @@ class MonitorViewModel extends ChangeNotifier {
     );
   }
 
+  /// Polls all configured switches concurrently and independently.
+  ///
+  /// Each switch updates `_switches` as soon as its own future completes so an
+  /// offline/slow switch never stalls healthy switches. Results from stale
+  /// [_pollGeneration] cycles or removed targets are discarded safely.
   Future<void> pollAllSwitches() async {
-    if (_isPollingNow || _disposed) return;
-    _isPollingNow = true;
-    _safeNotify();
+    if (_disposed) return;
 
-    try {
-      if (_isDemoMode) {
-        _switches = DemoRigGenerator.advanceSimulation(
-          _switches,
-          intervalSeconds: _pollIntervalSeconds,
-        );
-        _rebuildAlerts();
-        return;
-      }
-
-      if (_targets.isEmpty) return;
-      final previousByIp = {for (final s in _switches) s.ipAddress: s};
-      final results = await Future.wait(
-        _targets.map(
-          (t) => _repository.pollSwitch(t, previousState: previousByIp[t.ipAddress]),
-        ),
+    if (_isDemoMode) {
+      _switches = DemoRigGenerator.advanceSimulation(
+        _switches,
+        intervalSeconds: _pollIntervalSeconds,
       );
-      if (_disposed) return;
-      _switches = results;
       _rebuildAlerts();
-    } finally {
-      _isPollingNow = false;
       _safeNotify();
+      return;
+    }
+
+    if (_targets.isEmpty) return;
+
+    final generation = _pollGeneration;
+    final snapshotTargets = List<SwitchTargetConfig>.from(_targets);
+    final previousByIp = {for (final s in _switches) s.ipAddress: s};
+
+    final futures = <Future<void>>[];
+    for (final target in snapshotTargets) {
+      if (_inFlightSwitchIps.contains(target.ipAddress)) continue;
+      _inFlightSwitchIps.add(target.ipAddress);
+
+      futures.add(() async {
+        try {
+          final updated = await _repository.pollSwitch(
+            target,
+            previousState: previousByIp[target.ipAddress],
+          );
+          if (_disposed || generation != _pollGeneration) return;
+          if (!_targets.any((t) => t.ipAddress == target.ipAddress)) return;
+
+          final nextSwitches = List<MonitoredSwitch>.from(_switches);
+          final existingIdx = nextSwitches
+              .indexWhere((s) => s.ipAddress == updated.ipAddress);
+          if (existingIdx >= 0) {
+            nextSwitches[existingIdx] = updated;
+          } else {
+            nextSwitches.add(updated);
+          }
+          // Keep display order aligned with configured _targets order
+          final orderByIp = {
+            for (var i = 0; i < _targets.length; i++) _targets[i].ipAddress: i,
+          };
+          nextSwitches.sort(
+            (a, b) => (orderByIp[a.ipAddress] ?? 9999)
+                .compareTo(orderByIp[b.ipAddress] ?? 9999),
+          );
+          _switches = nextSwitches;
+          _rebuildAlerts();
+        } finally {
+          _inFlightSwitchIps.remove(target.ipAddress);
+          _safeNotify();
+        }
+      }());
+    }
+
+    if (futures.isNotEmpty) {
+      _safeNotify();
+      await Future.wait(futures);
     }
   }
 
-  void _rebuildAlerts() {
+  void _rebuildAlerts({DateTime? now}) {
     final generated = <TriageAlert>[];
     for (final sw in _switches) {
       generated.addAll(_repository.evaluateSwitchAlerts(sw));
     }
-    generated.addAll(_syslogAlertsByKey.values);
     if (_baseline != null) {
       _baselineDrifts = _baselineService.diff(_baseline!, _switches);
       for (final drift in _baselineDrifts) {
@@ -741,12 +853,7 @@ class MonitorViewModel extends ChangeNotifier {
     } else {
       _baselineDrifts = [];
     }
-    generated.sort((a, b) {
-      final sevCmp = a.severity.index.compareTo(b.severity.index);
-      if (sevCmp != 0) return sevCmp;
-      return b.timestamp.compareTo(a.timestamp);
-    });
-    _alerts = generated;
+    _alertManager.reconcilePollAlerts(generated, now: now);
   }
 
   // --- Demo Mode (with auto-clear on exit) ---
@@ -760,17 +867,20 @@ class MonitorViewModel extends ChangeNotifier {
 
   void enterDemoMode({bool startTour = false}) {
     stopMonitoring();
+    _pollGeneration++;
+    _inFlightSwitchIps.clear();
     _isDemoMode = true;
     _lastError = null;
     _fixCommand = null;
     _baseline = null;
     _baselineDrifts = [];
     _syslogEvents.clear();
-    _syslogAlertsByKey.clear();
+    _recentSyslogFingerprints.clear();
+    _alertManager.clearAll();
     _syslogCorrelator.resetFlapHistory();
     _switches = DemoRigGenerator.createFestivalRig(
       resolveName: (mac, fallback) {
-        final saved = _repository.database.getDeviceByMac(mac);
+        final saved = _repository.getCachedDeviceByMac(mac);
         if (saved != null && saved.hasCustomName) return saved.name;
         return fallback;
       },
@@ -779,7 +889,7 @@ class MonitorViewModel extends ChangeNotifier {
       final res = _syslogCorrelator.correlate(ev, _switches);
       _syslogEvents.insert(0, res.event);
       if (res.alert != null) {
-        _syslogAlertsByKey[res.alert!.dedupeKey] = res.alert!;
+        _alertManager.upsertSyslogAlert(res.alert!, now: res.event.receivedAt);
       }
     }
     _rebuildAlerts();
@@ -797,12 +907,14 @@ class MonitorViewModel extends ChangeNotifier {
 
   void exitDemoMode() {
     stopMonitoring();
+    _pollGeneration++;
+    _inFlightSwitchIps.clear();
     _isDemoMode = false;
     _showGuidedTour = false;
     _switches = [];
-    _alerts = [];
+    _alertManager.clearAll();
     _syslogEvents.clear();
-    _syslogAlertsByKey.clear();
+    _recentSyslogFingerprints.clear();
     _syslogCorrelator.resetFlapHistory();
     _baseline = null;
     _baselineDrifts = [];
@@ -836,7 +948,7 @@ class MonitorViewModel extends ChangeNotifier {
       final updatedPorts = sw.ports.map((p) {
         if (p.connectedDevices.isEmpty) return p;
         final updatedDevices = p.connectedDevices.map((d) {
-          final saved = _repository.database.getDeviceByMac(d.macAddress);
+          final saved = _repository.getCachedDeviceByMac(d.macAddress);
           if (saved != null && saved.name.trim().isNotEmpty) {
             return d.copyWith(
               displayName: saved.name,
@@ -891,10 +1003,16 @@ class MonitorViewModel extends ChangeNotifier {
       exitDemoMode();
     }
 
+    _pollGeneration++;
     for (final target in result.targets) {
       final idx = _targets.indexWhere((t) => t.ipAddress == target.ipAddress);
       if (idx >= 0) {
-        _targets[idx] = target;
+        // Preserve existing SNMP community & port so importing a design never
+        // overwrites working OS-keychain credentials with 'public'.
+        final existing = _targets[idx];
+        _targets[idx] = existing.copyWith(
+          customName: target.customName ?? existing.customName,
+        );
       } else {
         _targets.add(target);
       }
@@ -921,13 +1039,19 @@ class MonitorViewModel extends ChangeNotifier {
   }
 
   // --- Export Helpers ---
-  String exportMarkdownReport() =>
-      ReportExportService.toMarkdown(switches: _switches, alerts: _alerts);
+  String exportMarkdownReport() => ReportExportService.toMarkdown(
+    switches: _switches,
+    alerts: alerts,
+    resolvedAlerts: resolvedAlerts,
+  );
 
   String exportCsvReport() => ReportExportService.toCsv(switches: _switches);
 
-  String exportJsonReport() =>
-      ReportExportService.toJsonString(switches: _switches, alerts: _alerts);
+  String exportJsonReport() => ReportExportService.toJsonString(
+    switches: _switches,
+    alerts: alerts,
+    resolvedAlerts: resolvedAlerts,
+  );
 
   void _safeNotify() {
     if (!_disposed) {
@@ -939,11 +1063,13 @@ class MonitorViewModel extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _pollTimer?.cancel();
+    _syslogNotifyTimer?.cancel();
     _dbSub?.cancel();
     _syslogSub?.cancel();
     _sharedLogSub?.cancel();
     _sharedLogTail.dispose();
     _syslogListener.dispose();
+    _repository.dispose();
     super.dispose();
   }
 }

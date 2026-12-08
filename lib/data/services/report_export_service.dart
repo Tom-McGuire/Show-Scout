@@ -14,6 +14,7 @@ class ReportExportService {
   static String toMarkdown({
     required List<MonitoredSwitch> switches,
     required List<TriageAlert> alerts,
+    List<TriageAlert> resolvedAlerts = const [],
   }) {
     final buf = StringBuffer();
     buf.writeln('# Show Scout — Live Production Network Health Report');
@@ -37,6 +38,21 @@ class ReportExportService {
       for (final a in alerts) {
         buf.writeln(
           '| ${a.severity.label} | ${a.switchName} | ${a.portName ?? '-'} | ${a.headline} | ${a.whatToCheck} |',
+        );
+      }
+      buf.writeln();
+    }
+
+    if (resolvedAlerts.isNotEmpty) {
+      buf.writeln('## Resolved Alert History');
+      buf.writeln('| Severity | Switch | Port | First Seen | Cleared | What Happened |');
+      buf.writeln('| :--- | :--- | :--- | :--- | :--- | :--- |');
+      for (final a in resolvedAlerts) {
+        buf.writeln(
+          '| ${a.severity.label} | ${a.switchName} | ${a.portName ?? '-'} | '
+          '${_tsFormat.format(a.effectiveFirstSeen.toLocal())} | '
+          '${a.clearedAt != null ? _tsFormat.format(a.clearedAt!.toLocal()) : '-'} | '
+          '${a.headline} |',
         );
       }
       buf.writeln();
@@ -125,6 +141,7 @@ class ReportExportService {
   static String toJsonString({
     required List<MonitoredSwitch> switches,
     required List<TriageAlert> alerts,
+    List<TriageAlert> resolvedAlerts = const [],
   }) {
     final payload = {
       'generatedAt': DateTime.now().toUtc().toIso8601String(),
@@ -135,8 +152,10 @@ class ReportExportService {
             alerts.where((a) => a.severity == AlertSeverity.critical).length,
         'warningAlerts':
             alerts.where((a) => a.severity == AlertSeverity.warning).length,
+        'resolvedAlerts': resolvedAlerts.length,
       },
       'alerts': alerts.map((a) => a.toJson()).toList(),
+      'resolvedAlerts': resolvedAlerts.map((a) => a.toJson()).toList(),
       'switches': switches
           .map(
             (sw) => {

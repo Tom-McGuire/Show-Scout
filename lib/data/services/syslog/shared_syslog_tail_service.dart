@@ -21,6 +21,7 @@ class SharedSyslogTailService {
   int _lastSeenLogId = 0;
   bool _isTailing = false;
   bool _pollingInFlight = false;
+  bool _dirty = false;
 
   bool get isTailing => _isTailing;
   bool get isDatabaseReady => _logDb.isInitialized;
@@ -100,20 +101,35 @@ class SharedSyslogTailService {
   }
 
   /// Fetches any events inserted after [_lastSeenLogId] and emits them in order.
+  /// Drains all pages if more than [limit] rows arrived, and re-runs if a
+  /// change notification arrived while a query was already in flight.
   Future<int> pollNewEvents({int limit = 500}) async {
-    if (!_isTailing || !_logDb.isInitialized || _pollingInFlight) return 0;
+    if (!_isTailing || !_logDb.isInitialized) return 0;
+    if (_pollingInFlight) {
+      _dirty = true;
+      return 0;
+    }
     _pollingInFlight = true;
     var count = 0;
     try {
-      final rows = await _logDb.getEventsAfterId(_lastSeenLogId, limit: limit);
-      for (final row in rows) {
-        if (row.id != null && row.id! > _lastSeenLogId) {
-          _lastSeenLogId = row.id!;
+      while (_isTailing && _logDb.isInitialized) {
+        _dirty = false;
+        final prevLastId = _lastSeenLogId;
+        final rows = await _logDb.getEventsAfterId(_lastSeenLogId, limit: limit);
+        for (final row in rows) {
+          if (row.id != null && row.id! > _lastSeenLogId) {
+            _lastSeenLogId = row.id!;
+          }
+          if (!_eventController.isClosed) {
+            _eventController.add(fromSharedEvent(row));
+          }
+          count++;
         }
-        if (!_eventController.isClosed) {
-          _eventController.add(fromSharedEvent(row));
+        final advanced = _lastSeenLogId > prevLastId;
+        final hasMorePages = rows.length >= limit && advanced;
+        if (!hasMorePages && !_dirty) {
+          break;
         }
-        count++;
       }
     } catch (_) {
       // Resilient to transient SQLite contention

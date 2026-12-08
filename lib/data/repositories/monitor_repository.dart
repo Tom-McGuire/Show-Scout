@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:network_suite_shared/network_suite_shared.dart';
 
 import '../../core/constants.dart';
@@ -12,19 +14,60 @@ class MonitorRepository {
     SnmpPoller? snmpPoller,
     SharedDeviceDatabase? database,
     ArpCacheParser? arpCacheParser,
+    this.igmpQuerierSyncInterval = const Duration(seconds: 60),
+    this.maxConcurrentArpProbes = 32,
   }) : _snmpPoller = snmpPoller ?? const SnmpPollerService(),
        _database = database ?? SharedDeviceDatabase.instance,
-       _arpCacheParser = arpCacheParser ?? ArpCacheParser();
+       _arpCacheParser = arpCacheParser ?? ArpCacheParser() {
+    _dbSub = _database.onDatabaseChanged.listen((_) {
+      refreshDeviceCache();
+    });
+  }
 
   final SnmpPoller _snmpPoller;
   final SharedDeviceDatabase _database;
   final ArpCacheParser _arpCacheParser;
+  final Duration igmpQuerierSyncInterval;
+  final int maxConcurrentArpProbes;
+
+  StreamSubscription<void>? _dbSub;
+  Map<String, SharedDevice>? _deviceCache;
+  final Map<String, DateTime> _lastQuerierSyncByMac = {};
 
   SharedDeviceDatabase get database => _database;
 
+  void dispose() {
+    _dbSub?.cancel();
+    _dbSub = null;
+  }
+
+  /// Reloads the in-memory MAC -> [SharedDevice] cache from SQLite so SNMP
+  /// polling performs O(1) in-memory lookups instead of 4 synchronous queries
+  /// per FDB MAC entry on the UI isolate.
+  void refreshDeviceCache() {
+    if (!_database.isInitialized) {
+      _deviceCache = null;
+      return;
+    }
+    try {
+      final all = _database.getAllDevices();
+      _deviceCache = {for (final d in all) d.macAddress: d};
+    } catch (_) {
+      // Retain previous cache if DB is temporarily unavailable.
+    }
+  }
+
+  SharedDevice? _lookupCachedDevice(String normalizedMac) {
+    if (!_database.isInitialized) return null;
+    if (_deviceCache == null) {
+      refreshDeviceCache();
+    }
+    return _deviceCache?[normalizedMac];
+  }
+
   String resolveDeviceName(String mac) {
     final normalized = SharedDevice.normalizeMac(mac);
-    final saved = _database.getDeviceByMac(normalized);
+    final saved = _lookupCachedDevice(normalized);
     if (saved != null && saved.name.trim().isNotEmpty) {
       return saved.name;
     }
@@ -40,7 +83,7 @@ class MonitorRepository {
 
   String resolveVendor(String mac) {
     final normalized = SharedDevice.normalizeMac(mac);
-    final saved = _database.getDeviceByMac(normalized);
+    final saved = _lookupCachedDevice(normalized);
     if (saved?.vendor != null && saved!.vendor!.trim().isNotEmpty) {
       return saved.vendor!;
     }
@@ -48,16 +91,20 @@ class MonitorRepository {
   }
 
   bool hasCustomDeviceName(String mac) {
-    final saved = _database.getDeviceByMac(SharedDevice.normalizeMac(mac));
+    final saved = _lookupCachedDevice(SharedDevice.normalizeMac(mac));
     return saved?.hasCustomName ?? false;
   }
 
   String? resolveDeviceType(String mac) {
-    final saved = _database.getDeviceByMac(SharedDevice.normalizeMac(mac));
+    final saved = _lookupCachedDevice(SharedDevice.normalizeMac(mac));
     if (saved?.deviceType != null) return saved!.deviceType;
     final vendor = OuiLookup.lookupVendorOrNull(mac);
     return OuiLookup.inferCategory(vendor).key;
   }
+
+  /// Looks up a device from the in-memory cache (initializing it on demand).
+  SharedDevice? getCachedDeviceByMac(String mac) =>
+      _lookupCachedDevice(SharedDevice.normalizeMac(mac));
 
   /// Saves a user-friendly name for [mac] into `shared_devices.db`, syncing
   /// immediately across all running Network Suite tools.
@@ -93,6 +140,7 @@ class MonitorRepository {
         ),
       );
     }
+    refreshDeviceCache();
   }
 
   /// Polls a single switch via SNMP and returns the updated [MonitoredSwitch].
@@ -113,25 +161,30 @@ class MonitorRepository {
       );
 
       // Sync IGMP Querier badge to shared_devices.db when bridge MAC is known.
+      // Use markIgmpQuerier() so existing user-defined custom names are never
+      // overwritten, and throttle writes to state transitions or >= 60s so we
+      // do not bump PRAGMA data_version every 5s poll across suite apps.
       if (result.isIgmpQuerier && result.stpBridgeMac != null) {
-        try {
-          final nowUtc = DateTime.now().toUtc();
-          _database.upsertDevice(
-            SharedDevice(
-              macAddress: result.stpBridgeMac!,
+        final normalizedMac = SharedDevice.normalizeMac(result.stpBridgeMac!);
+        final nowUtc = DateTime.now().toUtc();
+        final wasQuerier = previousState?.isIgmpQuerier ?? false;
+        final lastSync = _lastQuerierSyncByMac[normalizedMac];
+        final shouldSync = !wasQuerier ||
+            lastSync == null ||
+            nowUtc.difference(lastSync) >= igmpQuerierSyncInterval;
+        if (shouldSync) {
+          try {
+            _database.markIgmpQuerier(
+              normalizedMac,
+              seenAt: nowUtc,
               name: result.friendlyName,
               vendor: result.vendorModel,
-              deviceType: DeviceCategory.switchDevice.key,
               sourceApp: AppConstants.sourceAppId,
-              createdAt: nowUtc,
-              updatedAt: nowUtc,
-              isIgmpQuerier: true,
-              lastQuerierSeen: nowUtc,
-              igmpQuerierVersion: 'IGMPv2',
-            ),
-          );
-        } catch (_) {
-          // Non-fatal if shared DB is read-only or uninitialized.
+            );
+            _lastQuerierSyncByMac[normalizedMac] = nowUtc;
+          } catch (_) {
+            // Non-fatal if shared DB is read-only or uninitialized.
+          }
         }
       }
 
@@ -148,6 +201,7 @@ class MonitorRepository {
           );
       return fallback.copyWith(
         isOnline: false,
+        isPending: false,
         lastError: e.toString(),
         lastPolledAt: DateTime.now(),
       );
@@ -172,16 +226,26 @@ class MonitorRepository {
     }
 
     final candidates = <DiscoveredSwitchCandidate>[];
-    final futures = uniqueHosts.entries.map((entry) async {
-      final found = await _snmpPoller.probeHost(
-        ipAddress: entry.key,
-        community: community,
-        port: snmpPort,
-        macAddress: entry.value,
-      );
-      if (found != null) candidates.add(found);
-    });
-    await Future.wait(futures);
+    final hostList = uniqueHosts.entries.toList(growable: false);
+    final limit = maxConcurrentArpProbes.clamp(1, 128);
+    var nextIndex = 0;
+
+    Future<void> worker() async {
+      while (true) {
+        if (nextIndex >= hostList.length) return;
+        final entry = hostList[nextIndex++];
+        final found = await _snmpPoller.probeHost(
+          ipAddress: entry.key,
+          community: community,
+          port: snmpPort,
+          macAddress: entry.value,
+        );
+        if (found != null) candidates.add(found);
+      }
+    }
+
+    final workerCount = hostList.length < limit ? hostList.length : limit;
+    await Future.wait(List.generate(workerCount, (_) => worker()));
     candidates.sort((a, b) => a.ipAddress.compareTo(b.ipAddress));
     return candidates;
   }
@@ -202,6 +266,7 @@ class MonitorRepository {
       required String showImpact,
       required String whatToCheck,
       String? rawDetail,
+      bool isDeltaTriggered = false,
     }) {
       alerts.add(
         TriageAlert(
@@ -219,8 +284,14 @@ class MonitorRepository {
           whatToCheck: whatToCheck,
           source: 'SNMP',
           rawDetail: rawDetail,
+          isDeltaTriggered: isDeltaTriggered,
         ),
       );
+    }
+
+    // Do not emit alerts for saved switches before their first SNMP poll finishes
+    if (sw.isPending && sw.isOnline) {
+      return alerts;
     }
 
     if (!sw.isOnline) {
@@ -248,6 +319,7 @@ class MonitorRepository {
             'Check rack power, loose IEC/powerCON cable, or UPS load on ${sw.friendlyName}.',
         rawDetail:
             'sysUpTime dropped from ${sw.previousUptimeTicks} to ${sw.uptimeTicks}',
+        isDeltaTriggered: true,
       );
     }
 
@@ -262,6 +334,7 @@ class MonitorRepository {
             'Check primary/backup ring uplinks for loose fiber or copper patch cables.',
         rawDetail:
             'dot1dStpTopChanges +${sw.stpTopologyChangesDelta} (total ${sw.stpTopologyChanges})',
+        isDeltaTriggered: true,
       );
     }
 
@@ -277,7 +350,9 @@ class MonitorRepository {
       );
     }
 
-    if (sw.igmpSnoopingEnabled && sw.igmpVlans.isEmpty) {
+    if (sw.igmpSnoopingEnabled &&
+        sw.igmpQuerierMibSupported &&
+        sw.igmpVlans.isEmpty) {
       addAlert(
         key: 'igmp-no-querier',
         severity: AlertSeverity.critical,
@@ -383,6 +458,7 @@ class MonitorRepository {
               'Swap Cat6A cable, inspect etherCON barrel, or clean fiber connector on ${p.portName}.',
           rawDetail:
               'inErrors=${p.inErrors} (+${p.inErrorsDelta}), outErrors=${p.outErrors} (+${p.outErrorsDelta})',
+          isDeltaTriggered: true,
         );
       }
 

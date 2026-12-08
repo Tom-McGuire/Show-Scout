@@ -110,6 +110,7 @@ class SyslogEvent {
   final String? plainEnglishSummary;
 
   SyslogEvent copyWith({
+    String? ingestedBy,
     String? matchedSwitchIp,
     String? matchedSwitchName,
     int? normalizedPortNumber,
@@ -132,7 +133,7 @@ class SyslogEvent {
       rawPayload: rawPayload,
       hostname: hostname,
       appName: appName,
-      ingestedBy: ingestedBy,
+      ingestedBy: ingestedBy ?? this.ingestedBy,
       parsedPortHint: parsedPortHint,
       matchedSwitchIp: matchedSwitchIp ?? this.matchedSwitchIp,
       matchedSwitchName: matchedSwitchName ?? this.matchedSwitchName,

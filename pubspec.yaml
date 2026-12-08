@@ -2,7 +2,7 @@ name: show_scout
 description: "Show Scout - Live Production & AV Network Health Monitor"
 publish_to: 'none'
 
-version: 0.5.4-beta+1
+version: 0.6.0-beta+1
 
 environment:
   sdk: ^3.13.0

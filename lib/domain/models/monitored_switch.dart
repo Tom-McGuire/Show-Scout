@@ -56,6 +56,7 @@ class MonitoredSwitch {
     this.sysDescr,
     this.vendorModel = 'Managed Switch',
     this.isOnline = true,
+    this.isPending = false,
     this.lastError,
     this.uptimeTicks,
     this.previousUptimeTicks,
@@ -71,6 +72,7 @@ class MonitoredSwitch {
     this.stpTopologyChanges = 0,
     this.stpTopologyChangesDelta = 0,
     this.igmpSnoopingEnabled = false,
+    this.igmpQuerierMibSupported = true,
     this.igmpVlans = const [],
     this.vlanNames = const {},
     this.ports = const [],
@@ -87,6 +89,9 @@ class MonitoredSwitch {
   final String? sysDescr;
   final String vendorModel;
   final bool isOnline;
+  /// True when the switch target was restored from disk and has not yet
+  /// completed its first SNMP poll.
+  final bool isPending;
   final String? lastError;
 
   /// SNMP `sysUpTime` in hundredths of a second (TimeTicks).
@@ -107,6 +112,10 @@ class MonitoredSwitch {
   final int stpTopologyChangesDelta;
 
   final bool igmpSnoopingEnabled;
+  /// False when SNMP polling returned zero rows from both `IGMP-STD-MIB` and
+  /// vendor IGMP querier tables, preventing false "No IGMP Querier" alarms on
+  /// switches that do not expose those OIDs.
+  final bool igmpQuerierMibSupported;
   final List<IgmpVlanInfo> igmpVlans;
   final Map<int, String> vlanNames;
   final List<SwitchPortTelemetry> ports;
@@ -135,10 +144,19 @@ class MonitoredSwitch {
     return (poeConsumedWatts / poeBudgetWatts * 100.0).clamp(0.0, 100.0);
   }
 
-  bool get didReboot =>
-      uptimeTicks != null &&
-      previousUptimeTicks != null &&
-      uptimeTicks! < previousUptimeTicks!;
+  /// True when `sysUpTime` decreased between polls, excluding a normal
+  /// 32-bit unsigned TimeTicks wraparound (~497.1 days at 4,294,967,296 ticks).
+  bool get didReboot {
+    if (uptimeTicks == null || previousUptimeTicks == null) return false;
+    if (uptimeTicks! >= previousUptimeTicks!) return false;
+    const wrapHighThreshold = 4000000000; // ~463 days
+    const wrapLowThreshold = 259200000; // 30 days
+    if (previousUptimeTicks! >= wrapHighThreshold &&
+        uptimeTicks! < wrapLowThreshold) {
+      return false;
+    }
+    return true;
+  }
 
   int get activePortsCount => ports.where((p) => p.isOperUp).length;
   int get warningPortsCount =>
@@ -195,6 +213,7 @@ class MonitoredSwitch {
     String? sysDescr,
     String? vendorModel,
     bool? isOnline,
+    bool? isPending,
     String? lastError,
     bool clearLastError = false,
     int? uptimeTicks,
@@ -211,6 +230,7 @@ class MonitoredSwitch {
     int? stpTopologyChanges,
     int? stpTopologyChangesDelta,
     bool? igmpSnoopingEnabled,
+    bool? igmpQuerierMibSupported,
     List<IgmpVlanInfo>? igmpVlans,
     Map<int, String>? vlanNames,
     List<SwitchPortTelemetry>? ports,
@@ -227,6 +247,7 @@ class MonitoredSwitch {
       sysDescr: sysDescr ?? this.sysDescr,
       vendorModel: vendorModel ?? this.vendorModel,
       isOnline: isOnline ?? this.isOnline,
+      isPending: isPending ?? this.isPending,
       lastError: clearLastError ? null : (lastError ?? this.lastError),
       uptimeTicks: uptimeTicks ?? this.uptimeTicks,
       previousUptimeTicks: previousUptimeTicks ?? this.previousUptimeTicks,
@@ -243,6 +264,8 @@ class MonitoredSwitch {
       stpTopologyChangesDelta:
           stpTopologyChangesDelta ?? this.stpTopologyChangesDelta,
       igmpSnoopingEnabled: igmpSnoopingEnabled ?? this.igmpSnoopingEnabled,
+      igmpQuerierMibSupported:
+          igmpQuerierMibSupported ?? this.igmpQuerierMibSupported,
       igmpVlans: igmpVlans ?? this.igmpVlans,
       vlanNames: vlanNames ?? this.vlanNames,
       ports: ports ?? this.ports,

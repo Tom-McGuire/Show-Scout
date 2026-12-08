@@ -271,16 +271,14 @@ class SnmpParsers {
     return firstLine.length > 36 ? '${firstLine.substring(0, 36)}…' : firstLine;
   }
 
+  static final RegExp _sfpNamePattern = RegExp(
+    r'(?:^|[\s/_-])(?:sfp\+?|tengig(?:abitethernet)?|te(?=\d)|xg(?=\d|\b)|10g|25g|40g|100g|fiber|fibre|optical|opt(?=\d|\b))',
+    caseSensitive: false,
+  );
+
   /// Infers whether a port name represents an SFP / SFP+ fiber/uplink slot.
   static bool isSfpPortName(String portName, int speedMbps) {
-    final lower = portName.toLowerCase();
-    if (lower.contains('sfp') ||
-        lower.contains('te') ||
-        lower.contains('tengig') ||
-        lower.contains('10g') ||
-        lower.contains('xg') ||
-        lower.contains('fiber') ||
-        lower.contains('opt')) {
+    if (_sfpNamePattern.hasMatch(portName)) {
       return true;
     }
     return speedMbps >= 10000;

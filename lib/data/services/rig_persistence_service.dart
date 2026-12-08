@@ -81,6 +81,8 @@ class RigPersistenceService {
 
   final SecretVault _secretVault;
   final String? customFilePath;
+  Future<void> _writeQueue = Future<void>.value();
+  final Map<String, String> _lastWrittenCommunities = {};
 
   String get _filePath =>
       customFilePath ??
@@ -89,43 +91,55 @@ class RigPersistenceService {
   static String communitySecretKey(String ipAddress) =>
       '$_communityKeyPrefix${ipAddress.trim()}';
 
-  /// Saves non-sensitive rig metadata to JSON and stores SNMP community strings
-  /// exclusively in the OS credential vault (never in plaintext JSON).
-  Future<void> saveRig(SavedRigState state) async {
-    final file = File(_filePath);
-    if (!await file.parent.exists()) {
-      await file.parent.create(recursive: true);
-    }
+  Future<void> _enqueueWrite(Future<void> Function() task) {
+    final next = _writeQueue.then((_) => task(), onError: (_) => task());
+    _writeQueue = next.catchError((_) {});
+    return next;
+  }
 
-    // Store community strings securely in the OS Keychain
-    for (final target in state.targets) {
-      await _secretVault.write(
-        communitySecretKey(target.ipAddress),
-        target.community,
-      );
-    }
+  /// Saves non-sensitive rig metadata to JSON atomically (via `.tmp` + rename)
+  /// and stores changed SNMP community strings exclusively in the OS credential
+  /// vault (never in plaintext JSON). Overlapping calls are serialized.
+  Future<void> saveRig(SavedRigState state) {
+    return _enqueueWrite(() async {
+      final file = File(_filePath);
+      if (!await file.parent.exists()) {
+        await file.parent.create(recursive: true);
+      }
 
-    // Write ONLY non-sensitive metadata to JSON
-    final payload = <String, dynamic>{
-      'version': 1,
-      'savedAt': DateTime.now().toUtc().toIso8601String(),
-      'pollIntervalSeconds': state.pollIntervalSeconds,
-      'syslogPort': state.syslogPort,
-      'targets': state.targets
-          .map(
-            (t) => {
-              'ipAddress': t.ipAddress,
-              'snmpPort': t.snmpPort,
-              if (t.customName != null && t.customName!.trim().isNotEmpty)
-                'customName': t.customName!.trim(),
-            },
-          )
-          .toList(),
-      if (state.baseline != null) 'baseline': state.baseline!.toJson(),
-    };
+      // Store only new or changed community strings in the OS Keychain
+      for (final target in state.targets) {
+        final key = communitySecretKey(target.ipAddress);
+        if (_lastWrittenCommunities[key] != target.community) {
+          await _secretVault.write(key, target.community);
+          _lastWrittenCommunities[key] = target.community;
+        }
+      }
 
-    const encoder = JsonEncoder.withIndent('  ');
-    await file.writeAsString(encoder.convert(payload));
+      // Write ONLY non-sensitive metadata to JSON atomically via temp + rename
+      final payload = <String, dynamic>{
+        'version': 1,
+        'savedAt': DateTime.now().toUtc().toIso8601String(),
+        'pollIntervalSeconds': state.pollIntervalSeconds,
+        'syslogPort': state.syslogPort,
+        'targets': state.targets
+            .map(
+              (t) => {
+                'ipAddress': t.ipAddress,
+                'snmpPort': t.snmpPort,
+                if (t.customName != null && t.customName!.trim().isNotEmpty)
+                  'customName': t.customName!.trim(),
+              },
+            )
+            .toList(),
+        if (state.baseline != null) 'baseline': state.baseline!.toJson(),
+      };
+
+      const encoder = JsonEncoder.withIndent('  ');
+      final tmpFile = File('$_filePath.tmp');
+      await tmpFile.writeAsString(encoder.convert(payload), flush: true);
+      await tmpFile.rename(_filePath);
+    });
   }
 
   /// Loads the remembered rig from JSON and rehydrates SNMP community strings
@@ -163,6 +177,9 @@ class RigPersistenceService {
               (storedCommunity != null && storedCommunity.trim().isNotEmpty)
                   ? storedCommunity.trim()
                   : AppConstants.defaultCommunity;
+          if (storedCommunity != null && storedCommunity.trim().isNotEmpty) {
+            _lastWrittenCommunities[communitySecretKey(ip)] = community;
+          }
 
           targets.add(
             SwitchTargetConfig(
@@ -212,18 +229,30 @@ class RigPersistenceService {
   }
 
   /// Removes a single switch's community secret from the OS credential vault.
-  Future<void> deleteSwitchSecret(String ipAddress) async {
-    await _secretVault.delete(communitySecretKey(ipAddress));
+  Future<void> deleteSwitchSecret(String ipAddress) {
+    return _enqueueWrite(() async {
+      final key = communitySecretKey(ipAddress);
+      _lastWrittenCommunities.remove(key);
+      await _secretVault.delete(key);
+    });
   }
 
   /// Clears the saved rig JSON file and removes all stored switch secrets.
-  Future<void> clearSavedRig(List<String> switchIps) async {
-    for (final ip in switchIps) {
-      await _secretVault.delete(communitySecretKey(ip));
-    }
-    final file = File(_filePath);
-    if (await file.exists()) {
-      await file.delete();
-    }
+  Future<void> clearSavedRig(List<String> switchIps) {
+    return _enqueueWrite(() async {
+      for (final ip in switchIps) {
+        final key = communitySecretKey(ip);
+        _lastWrittenCommunities.remove(key);
+        await _secretVault.delete(key);
+      }
+      final file = File(_filePath);
+      if (await file.exists()) {
+        await file.delete();
+      }
+      final tmpFile = File('$_filePath.tmp');
+      if (await tmpFile.exists()) {
+        await tmpFile.delete();
+      }
+    });
   }
 }

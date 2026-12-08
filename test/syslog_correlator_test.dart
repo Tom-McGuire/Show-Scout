@@ -207,12 +207,25 @@ void main() {
           raw:
               '<131>1 2026-11-29T08:12:00Z foh igmp-tester 99 - - No IGMP Querier on VLAN 10',
           sourceIp: '10.10.1.50',
-        ),
+        ).copyWith(ingestedBy: 'igmp-tester'),
         switches,
       );
       expect(suite.event.category, SyslogEventCategory.companionAlert);
       expect(suite.alert?.severity, AlertSeverity.critical);
       expect(suite.alert?.source, 'Syslog (IGMP-Tester)');
+
+      // Unauthenticated remote UDP packets claiming app_name=arp-scout must NOT
+      // raise trusted companion suite alerts (prevents show-VLAN spoofing).
+      final spoofed = correlator.correlate(
+        SyslogMessageParser.parse(
+          raw:
+              '<131>1 2026-11-29T08:12:01Z rogue arp-scout 99 - - IP conflict detected',
+          sourceIp: '10.10.1.222',
+        ),
+        switches,
+      );
+      expect(spoofed.event.category, isNot(SyslogEventCategory.companionAlert));
+      expect(spoofed.alert, isNull);
     });
   });
 

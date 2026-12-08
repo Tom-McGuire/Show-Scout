@@ -71,9 +71,11 @@ class SwitchFaceplateCard extends StatelessWidget {
                     shape: BoxShape.circle,
                     color: !sw.isOnline || sw.hasCriticalIssue
                         ? AppTheme.error
-                        : (sw.hasWarningIssue
-                            ? AppTheme.warning
-                            : AppTheme.success),
+                        : (sw.isPending
+                            ? AppTheme.textMuted
+                            : (sw.hasWarningIssue
+                                ? AppTheme.warning
+                                : AppTheme.success)),
                   ),
                 ),
                 const SizedBox(width: 8),
@@ -124,7 +126,9 @@ class SwitchFaceplateCard extends StatelessWidget {
                   spacing: 4,
                   children: [
                     if (!sw.isOnline)
-                      _rolePill('OFFLINE', AppTheme.error),
+                      _rolePill('OFFLINE', AppTheme.error)
+                    else if (sw.isPending)
+                      _rolePill('PENDING', AppTheme.textMuted),
                     if (sw.isStpRoot)
                       _rolePill(
                         'STP ROOT',
