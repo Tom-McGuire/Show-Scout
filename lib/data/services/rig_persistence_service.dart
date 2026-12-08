@@ -143,8 +143,11 @@ class RigPersistenceService {
   }
 
   /// Loads the remembered rig from JSON and rehydrates SNMP community strings
-  /// from the OS credential vault. Returns `null` if no valid saved rig exists.
+  /// from the OS credential vault. Waits for any queued writes to finish first
+  /// so reads always observe the latest committed state. Returns `null` if no
+  /// valid saved rig exists.
   Future<SavedRigState?> loadRig() async {
+    await _writeQueue;
     final file = File(_filePath);
     if (!await file.exists()) return null;
 
