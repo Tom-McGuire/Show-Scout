@@ -61,7 +61,7 @@ class TopControlBar extends StatelessWidget {
                         ClipRRect(
                           borderRadius: BorderRadius.circular(6),
                           child: Image.asset(
-                            'assets/app_icon.png',
+                            'assets/icons/app_icon.png',
                             width: 32,
                             height: 32,
                             fit: BoxFit.cover,

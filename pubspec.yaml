@@ -2,7 +2,7 @@ name: show_scout
 description: "Show Scout - Live Production & AV Network Health Monitor"
 publish_to: 'none'
 
-version: 0.6.1-beta+1
+version: 0.6.2-beta+1
 
 environment:
   sdk: ^3.13.0
@@ -22,7 +22,7 @@ dependencies:
   network_suite_shared:
     git:
       url: https://github.com/Tom-McGuire/network-suite-shared.git
-      ref: v1.1.0
+      ref: v1.3.0
 
 dev_dependencies:
   flutter_test:
@@ -32,4 +32,4 @@ dev_dependencies:
 flutter:
   uses-material-design: true
   assets:
-    - assets/app_icon.png
+    - assets/icons/app_icon.png

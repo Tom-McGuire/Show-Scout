@@ -111,6 +111,19 @@ jobs:
         if: matrix.target == 'linux'
         run: |
           flutter build linux --release
+          cp assets/icons/app_icon.png build/linux/x64/release/bundle/show_scout.png
+          cat <<'EOF' > build/linux/x64/release/bundle/io.github.tommcguire.show_scout.desktop
+          [Desktop Entry]
+          Version=1.0
+          Type=Application
+          Name=Show Scout
+          Comment=Live Production & AV Network Health Monitor
+          Exec=show_scout %U
+          Icon=show_scout
+          Terminal=false
+          Categories=Network;Utility;
+          StartupWMClass=io.github.tommcguire.show_scout
+          EOF
           tar -czvf "${{ github.event.repository.name }}_linux_x64.tar.gz" -C build/linux/x64/release/bundle .
 
       - name: Build macOS
