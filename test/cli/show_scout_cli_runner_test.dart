@@ -411,4 +411,98 @@ void main() {
     final payload = jsonDecode(out.toString()) as Map<String, dynamic>;
     expect((payload['data'] as Map)['count'], 2);
   });
+
+  test('redirects stray print() calls to stderr and keeps stdout pure JSON', () async {
+    final noisyPoller = _NoisyPrintPoller();
+    final out = StringBuffer();
+    final err = StringBuffer();
+    final runner = ShowScoutCliRunner(
+      snmpPoller: noisyPoller,
+      adapterService: const _FakeAdapters(),
+      outSink: out,
+      errSink: err,
+      hasTerminal: false,
+      environment: const {},
+    );
+
+    final code = await runner.run([
+      '--data-dir',
+      tempDir.path,
+      '--json',
+      'poll',
+      '--switch',
+      '127.0.0.1',
+      '--port',
+      '1161',
+    ]);
+    expect(code, SuiteExitCode.ok);
+
+    // stdout MUST parse cleanly as a single JSON object with zero INFO lines
+    final stdoutStr = out.toString().trim();
+    expect(stdoutStr.startsWith('{'), isTrue);
+    expect(stdoutStr.contains('INFO:'), isFalse);
+    final payload = jsonDecode(stdoutStr) as Map<String, dynamic>;
+    expect(payload['ok'], isTrue);
+
+    // Stray print() output is captured on stderr instead
+    expect(err.toString(), contains('INFO: Snmp v2c session initialized.'));
+  });
+
+  test('real SnmpPollerService with dart_snmp Level.OFF emits zero stdout logs', () async {
+    final out = StringBuffer();
+    final err = StringBuffer();
+    final freePort = await _pickFreePort();
+    final runner = ShowScoutCliRunner(
+      snmpPoller: const SnmpPollerService(
+        timeout: Duration(milliseconds: 100),
+      ),
+      adapterService: const _FakeAdapters(),
+      outSink: out,
+      errSink: err,
+      hasTerminal: false,
+      environment: const {},
+    );
+
+    final code = await runner.run([
+      '--data-dir',
+      tempDir.path,
+      '--json',
+      'poll',
+      '--switch',
+      '127.0.0.1',
+      '--port',
+      '$freePort',
+    ]);
+    expect(code, SuiteExitCode.ok);
+
+    final stdoutStr = out.toString().trim();
+    expect(stdoutStr.startsWith('{'), isTrue);
+    expect(stdoutStr.contains('INFO:'), isFalse);
+    final payload = jsonDecode(stdoutStr) as Map<String, dynamic>;
+    expect(payload['ok'], isTrue);
+    expect(err.toString(), isEmpty);
+  });
+}
+
+class _NoisyPrintPoller extends _FakePoller {
+  @override
+  Future<MonitoredSwitch> pollSwitch({
+    required SwitchTargetConfig target,
+    MonitoredSwitch? previousState,
+    required String Function(String mac) resolveDeviceName,
+    required String Function(String mac) resolveVendor,
+    required bool Function(String mac) hasCustomName,
+    required String? Function(String mac) resolveDeviceType,
+  }) async {
+    // ignore: avoid_print
+    print('INFO: Snmp v2c session initialized.');
+    return super.pollSwitch(
+      target: target,
+      previousState: previousState,
+      resolveDeviceName: resolveDeviceName,
+      resolveVendor: resolveVendor,
+      hasCustomName: hasCustomName,
+      resolveDeviceType: resolveDeviceType,
+    );
+  }
 }

@@ -36,6 +36,7 @@ class ShowScoutCliRunner extends SuiteCliRunner {
   }) : _snmpPoller = snmpPoller ?? const SnmpPollerService(),
        _adapterService = adapterService ?? const NetworkAdapterService(),
        _environment = environment ?? Platform.environment,
+       _errSink = errSink ?? stderr,
        _shutdownHook = _ShutdownHook(),
        super(
          appId: 'show-scout',
@@ -64,6 +65,7 @@ class ShowScoutCliRunner extends SuiteCliRunner {
   final SnmpPoller _snmpPoller;
   final NetworkAdapterService _adapterService;
   final Map<String, String> _environment;
+  final StringSink _errSink;
   final _ShutdownHook _shutdownHook;
 
   SnmpPoller get snmpPoller => _snmpPoller;
@@ -72,6 +74,19 @@ class ShowScoutCliRunner extends SuiteCliRunner {
 
   @override
   Future<void> Function()? get onShutdown => _shutdownHook.trigger;
+
+  /// Wraps command execution in a zone that redirects any stray `print()` calls
+  /// (e.g. from third-party libraries) to [_errSink] so `stdout` stays strictly
+  /// valid JSON for machine consumers.
+  @override
+  Future<int> run(Iterable<String> args) {
+    return runZoned(
+      () => super.run(args),
+      zoneSpecification: ZoneSpecification(
+        print: (_, _, _, line) => _errSink.writeln(line),
+      ),
+    );
+  }
 
   /// Triggers any active `serve` daemon to stop gracefully (for tests/signals).
   Future<void> requestGracefulShutdown() => _shutdownHook.trigger();

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:dart_snmp/dart_snmp.dart';
+import 'package:logging/logging.dart';
 
 import '../../../core/constants.dart';
 import '../../../domain/models/connected_port_device.dart';
@@ -171,6 +172,7 @@ class SnmpPollerService implements SnmpPoller {
         version: SnmpVersion.v2c,
         retries: 0,
         timeout: probeTimeout,
+        logLevel: Level.OFF,
       );
 
       final sysNameMsg = await _safeGet(
@@ -230,6 +232,7 @@ class SnmpPollerService implements SnmpPoller {
       version: SnmpVersion.v2c,
       retries: 1,
       timeout: timeout,
+      logLevel: Level.OFF,
     );
 
     String sysName = target.customName ?? previousState?.sysName ?? target.ipAddress;
