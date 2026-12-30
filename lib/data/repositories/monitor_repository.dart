@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:network_suite_shared/network_suite_shared.dart';
+import 'package:network_suite_shared/network_suite_shared_core.dart';
 
 import '../../core/constants.dart';
 import '../../domain/models/monitored_switch.dart';

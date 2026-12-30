@@ -1,8 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
-import 'package:network_suite_shared/network_suite_shared.dart';
+import 'package:network_suite_shared/network_suite_shared_core.dart';
 import 'package:path/path.dart' as p;
 
 import '../../core/constants.dart';
@@ -10,46 +9,56 @@ import '../../domain/models/monitored_switch.dart';
 import '../../domain/models/show_baseline.dart';
 import 'snmp/snmp_parsers.dart';
 
-/// Abstract credential vault backed by the OS Keychain (Windows Credential
-/// Manager, macOS Keychain, Linux libsecret) in production and an in-memory
-/// fake in tests.
-abstract class SecretVault {
+/// Pure-Dart credential store interface for SNMP community secrets.
+///
+/// GUI builds inject `OsKeychainSecretVault` (backed by `flutter_secure_storage`),
+/// while headless CLI workers inject [InMemoryCredentialStore] or
+/// [StaticCommunityCredentialStore] so CLI binaries have zero Flutter imports.
+abstract class CredentialStore {
   Future<String?> read(String key);
   Future<void> write(String key, String value);
   Future<void> delete(String key);
 }
 
-/// Production [SecretVault] using `flutter_secure_storage`.
-class OsKeychainSecretVault implements SecretVault {
-  OsKeychainSecretVault({FlutterSecureStorage? storage})
-    : _storage = storage ?? const FlutterSecureStorage();
+/// Backwards-compatible alias for [CredentialStore].
+typedef SecretVault = CredentialStore;
 
-  final FlutterSecureStorage _storage;
+/// In-memory pure-Dart [CredentialStore] (used by CLI and unit tests).
+class InMemoryCredentialStore implements CredentialStore {
+  InMemoryCredentialStore([Map<String, String>? initial])
+    : _store = Map<String, String>.from(initial ?? const {});
+
+  final Map<String, String> _store;
 
   @override
-  Future<String?> read(String key) async {
-    try {
-      return await _storage.read(key: key);
-    } catch (_) {
-      return null;
-    }
-  }
+  Future<String?> read(String key) async => _store[key];
 
   @override
   Future<void> write(String key, String value) async {
-    try {
-      await _storage.write(key: key, value: value);
-    } catch (_) {
-      // Non-fatal in headless environments without a running secret service.
-    }
+    _store[key] = value;
   }
 
   @override
   Future<void> delete(String key) async {
-    try {
-      await _storage.delete(key: key);
-    } catch (_) {}
+    _store.remove(key);
   }
+}
+
+/// Pure-Dart [CredentialStore] that supplies a fixed community string (e.g.
+/// from `--community` or `--community-env`) for every switch in a rig file.
+class StaticCommunityCredentialStore implements CredentialStore {
+  const StaticCommunityCredentialStore(this.community);
+
+  final String community;
+
+  @override
+  Future<String?> read(String key) async => community;
+
+  @override
+  Future<void> write(String key, String value) async {}
+
+  @override
+  Future<void> delete(String key) async {}
 }
 
 /// Persisted show rig configuration restored on startup.
@@ -72,21 +81,23 @@ class SavedRigState {
 /// all SNMP community strings strictly inside the OS native credential vault.
 class RigPersistenceService {
   RigPersistenceService({
-    SecretVault? secretVault,
+    CredentialStore? secretVault,
+    CredentialStore? credentialStore,
     this.customFilePath,
-  }) : _secretVault = secretVault ?? OsKeychainSecretVault();
+  }) : _secretVault =
+           credentialStore ?? secretVault ?? InMemoryCredentialStore();
 
   static const int maxRigFileBytes = 4 * 1024 * 1024;
   static const String _communityKeyPrefix = 'show_scout.snmp.community.';
 
-  final SecretVault _secretVault;
+  final CredentialStore _secretVault;
   final String? customFilePath;
   Future<void> _writeQueue = Future<void>.value();
   final Map<String, String> _lastWrittenCommunities = {};
 
   String get _filePath =>
       customFilePath ??
-      p.join(SharedDeviceDatabase.getDefaultDirectoryPath(), 'show_scout_rig.json');
+      p.join(SuitePaths.rootDataDir(), 'show_scout_rig.json');
 
   static String communitySecretKey(String ipAddress) =>
       '$_communityKeyPrefix${ipAddress.trim()}';

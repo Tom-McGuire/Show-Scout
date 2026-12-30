@@ -9,6 +9,7 @@ import '../../data/services/baseline_service.dart';
 import '../../data/services/demo_rig_generator.dart';
 import '../../data/services/net_design_bridge_service.dart';
 import '../../data/services/network_adapter_service.dart';
+import '../../data/services/os_keychain_secret_vault.dart';
 import '../../data/services/report_export_service.dart';
 import '../../data/services/rig_persistence_service.dart';
 import '../../data/services/snmp/snmp_poller_service.dart';
@@ -70,7 +71,9 @@ class MonitorViewModel extends ChangeNotifier {
        _syslogCorrelator = syslogCorrelator ?? SyslogPortCorrelator(),
        _baselineService = baselineService ?? const BaselineService(),
        _netDesignBridge = netDesignBridge ?? const NetDesignBridgeService(),
-       _rigPersistence = rigPersistence ?? RigPersistenceService(),
+       _rigPersistence =
+           rigPersistence ??
+           RigPersistenceService(credentialStore: OsKeychainSecretVault()),
        _alertManager = alertLifecycle ?? AlertLifecycleManager() {
     _dbSub = _repository.database.onDatabaseChanged.listen((_) {
       _refreshDeviceNamesFromDb();

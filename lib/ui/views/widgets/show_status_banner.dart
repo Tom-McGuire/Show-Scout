@@ -277,9 +277,11 @@ class ShowStatusBanner extends StatelessWidget {
                           vertical: 2,
                         ),
                         minimumSize: const Size(0, 24),
-                        textStyle: const TextStyle(fontSize: 10),
                       ),
-                      child: Text(fault.label),
+                      child: Text(
+                        fault.label,
+                        style: const TextStyle(fontSize: 10),
+                      ),
                     ),
                     const SizedBox(width: 6),
                   ],
